@@ -72,11 +72,17 @@ async fn remote_data_source_for(
 ) -> (crate::api::AdminServer, TuiDataSource) {
     use crate::api::AdminServer;
     let server = AdminServer::new(
-        "127.0.0.1:0".parse().expect("addr"),
+        Some("127.0.0.1:0".parse().expect("addr")),
+        None,
         Arc::clone(mgr),
         auth_token.clone(),
     );
-    let addr = server.start().await.expect("start admin");
+    let addr = server
+        .start()
+        .await
+        .expect("start admin")
+        .tcp
+        .expect("tcp bound");
     (
         server,
         TuiDataSource {
@@ -1247,7 +1253,7 @@ fn build_remote_tui_test_config(conf_dir: &std::path::Path) -> MainConfig {
     cfg.global.config_dir = conf_dir.to_path_buf();
     cfg.per_tunnel.enabled = false;
     cfg.admin.enabled = true;
-    cfg.admin.bind = "0.0.0.0:9090".parse().expect("bind");
+    cfg.admin.bind = Some("0.0.0.0:9090".parse().expect("bind"));
     cfg.admin.auth_token = Some("remote-tok-123".to_string());
     cfg.shared_listeners.push(SharedListenerSettings {
         name: "s5-remote".to_string(),
@@ -1290,11 +1296,13 @@ async fn test_tui_remote_http_config_preserves_redacted_secrets_and_auth() {
     let mgr = Arc::new(TunnelManager::new(cfg, tunnels).expect("mgr"));
     mgr.set_config_path(toml_path.clone());
     let server = AdminServer::new(
-        "127.0.0.1:0".parse().expect("addr"),
+        Some("127.0.0.1:0".parse().expect("addr")),
+        None,
         Arc::clone(&mgr),
         Some("remote-tok-123".to_string()),
     );
-    let addr = server.start().await.expect("start admin");
+    let listen = server.start().await.expect("start admin");
+    let addr = listen.tcp.expect("tcp bound");
 
     let mut app = TuiApp::new(
         TuiDataSource {
@@ -1374,12 +1382,9 @@ async fn test_tui_remote_http_config_preserves_redacted_secrets_and_auth() {
         .await
         .expect("save rotated");
     app.refresh().await.expect("refresh after token rotation");
+    let rotated = MainConfig::from_file(&toml_path).expect("toml");
     assert_eq!(
-        MainConfig::from_file(&toml_path)
-            .expect("toml")
-            .admin
-            .auth_token
-            .as_deref(),
+        rotated.admin.auth_token.as_deref(),
         Some("remote-tok-rotated")
     );
 
@@ -1410,11 +1415,17 @@ async fn test_tui_failed_save_leaves_no_redacted_placeholder_on_disk() {
     let mgr = Arc::new(TunnelManager::new(cfg, tunnels).expect("mgr"));
     mgr.set_config_path(toml_path.clone());
     let server = AdminServer::new(
-        "127.0.0.1:0".parse().expect("addr"),
+        Some("127.0.0.1:0".parse().expect("addr")),
+        None,
         Arc::clone(&mgr),
         Some("remote-tok-123".to_string()),
     );
-    let addr = server.start().await.expect("start admin");
+    let addr = server
+        .start()
+        .await
+        .expect("start admin")
+        .tcp
+        .expect("tcp bound");
 
     let mut app = TuiApp::new(
         TuiDataSource {
@@ -1809,4 +1820,52 @@ fn test_parse_admin_http_url_rejects_non_loopback_hosts() {
     ] {
         assert!(parse_admin_http_url(url).is_err(), "{url} must be rejected");
     }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_admin_http_request_over_unix_socket() {
+    // The TUI client path (`top`/`status`) over a `unix://` URL: no
+    // token is sent, and the daemon answers without one.
+    use crate::api::AdminServer;
+    use crate::tui::app::admin_http_request;
+
+    let temp = tempfile::TempDir::new().expect("temp");
+    let sock_path = temp.path().join("wpmulti.sock");
+    let mgr = Arc::new(TunnelManager::new(MainConfig::default(), Vec::new()).expect("mgr"));
+    let server = AdminServer::new(
+        None,
+        Some(sock_path.clone()),
+        Arc::clone(&mgr),
+        Some("tok".to_string()),
+    );
+    server.start().await.expect("start admin");
+
+    let url = format!("unix://{}", sock_path.display());
+    let body = admin_http_request(&url, "GET", "/status", None)
+        .await
+        .expect("socket request");
+    let val: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(val["total_tunnels"], 0);
+
+    server.stop().await;
+}
+
+#[test]
+fn test_parse_admin_endpoint() {
+    use crate::tui::app::parse_admin_endpoint;
+
+    // A Unix socket endpoint parses to its absolute path.
+    let endpoint = parse_admin_endpoint("unix:///run/user/1000/wpmulti.sock").expect("unix");
+    assert_eq!(
+        format!("{endpoint:?}"),
+        "Unix(\"/run/user/1000/wpmulti.sock\")"
+    );
+    // A relative socket path is rejected, as is an empty one.
+    assert!(parse_admin_endpoint("unix://relative/wpmulti.sock").is_err());
+    assert!(parse_admin_endpoint("unix://").is_err());
+    // Plain HTTP still parses to TCP (loopback only, as before).
+    let endpoint = parse_admin_endpoint("http://127.0.0.1:9090").expect("tcp");
+    assert_eq!(format!("{endpoint:?}"), "Tcp(\"127.0.0.1:9090\")");
+    assert!(parse_admin_endpoint("http://192.168.1.10:9090").is_err());
 }

@@ -27,6 +27,51 @@ fn test_config_file_owner_trusted() {
 }
 
 #[test]
+fn test_resolve_admin_socket_path() {
+    use crate::cli::commands::resolve_admin_socket_path_in;
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    // An explicit path wins over every environment value.
+    assert_eq!(
+        resolve_admin_socket_path_in(
+            Some(Path::new("/run/wpmulti/wpmulti.sock")),
+            None,
+            None,
+            None
+        ),
+        Some(PathBuf::from("/run/wpmulti/wpmulti.sock"))
+    );
+    // $XDG_RUNTIME_DIR wins when set and absolute.
+    assert_eq!(
+        resolve_admin_socket_path_in(None, Some(OsStr::new("/run/user/1000")), None, None),
+        Some(PathBuf::from("/run/user/1000/wpmulti.sock"))
+    );
+    // /run/user/<uid> is used when it exists and XDG is unset.
+    assert_eq!(
+        resolve_admin_socket_path_in(None, None, None, Some(PathBuf::from("/run/user/1000"))),
+        Some(PathBuf::from("/run/user/1000/wpmulti.sock"))
+    );
+    // $HOME is the last fallback.
+    assert_eq!(
+        resolve_admin_socket_path_in(None, None, Some(OsStr::new("/home/u")), None),
+        Some(PathBuf::from("/home/u/.wpmulti/wpmulti.sock"))
+    );
+    // A relative XDG_RUNTIME_DIR is ignored and HOME is used.
+    assert_eq!(
+        resolve_admin_socket_path_in(
+            None,
+            Some(OsStr::new("relative")),
+            Some(OsStr::new("/home/u")),
+            None
+        ),
+        Some(PathBuf::from("/home/u/.wpmulti/wpmulti.sock"))
+    );
+    // Nothing determinable at all.
+    assert_eq!(resolve_admin_socket_path_in(None, None, None, None), None);
+}
+
+#[test]
 fn test_cli_parse_run_defaults() {
     let args = vec!["wpmulti", "run"];
     let cli = Cli::try_parse_from(args).expect("parse run");
@@ -61,13 +106,14 @@ fn test_cli_parse_run_options() {
 
 #[test]
 fn test_cli_parse_top() {
-    // Default admin URL
+    // No --admin-url: the default Unix socket is resolved at dispatch
+    // (`resolve_admin_endpoint_url`), not by clap.
     let args_default = vec!["wpmulti", "top"];
     let cli_default = Cli::try_parse_from(args_default).expect("parse top default");
     assert_eq!(
         cli_default.command,
         Commands::Top {
-            admin_url: "http://127.0.0.1:9090".to_string(),
+            admin_url: None,
             auth_token_file: None,
         }
     );
@@ -78,7 +124,23 @@ fn test_cli_parse_top() {
     assert_eq!(
         cli_custom.command,
         Commands::Top {
-            admin_url: "http://10.0.0.1:8080".to_string(),
+            admin_url: Some("http://10.0.0.1:8080".to_string()),
+            auth_token_file: None,
+        }
+    );
+
+    // Unix socket URL
+    let args_unix = vec![
+        "wpmulti",
+        "top",
+        "--admin-url",
+        "unix:///run/user/1000/wpmulti.sock",
+    ];
+    let cli_unix = Cli::try_parse_from(args_unix).expect("parse top unix");
+    assert_eq!(
+        cli_unix.command,
+        Commands::Top {
+            admin_url: Some("unix:///run/user/1000/wpmulti.sock".to_string()),
             auth_token_file: None,
         }
     );
@@ -111,7 +173,7 @@ fn test_cli_parse_status() {
     assert_eq!(
         cli.command,
         Commands::Status {
-            admin_url: "http://127.0.0.1:9090".to_string(),
+            admin_url: Some("http://127.0.0.1:9090".to_string()),
             auth_token_file: None,
         }
     );
@@ -160,7 +222,7 @@ fn test_cli_parse_auth_token_file() {
     assert_eq!(
         cli.command,
         Commands::Status {
-            admin_url: "http://127.0.0.1:9090".to_string(),
+            admin_url: None,
             auth_token_file: Some(token_file),
         }
     );
@@ -625,8 +687,13 @@ AllowedIPs = 0.0.0.0/0
     let tunnel: TunnelConfig = load_tunnel_config_from_str("graceful-tun", wg_conf).unwrap();
     let manager = Arc::new(TunnelManager::new(cfg, vec![tunnel]).unwrap());
 
-    let admin_server = AdminServer::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&manager), None);
-    let admin_addr = admin_server.start().await.unwrap();
+    let admin_server = AdminServer::new(
+        Some("127.0.0.1:0".parse().unwrap()),
+        None,
+        Arc::clone(&manager),
+        None,
+    );
+    let admin_addr = admin_server.start().await.unwrap().tcp.expect("tcp bound");
     manager.start().await.unwrap();
 
     // Give ActiveProber a tick to start probing the unreachable peer

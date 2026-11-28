@@ -56,6 +56,11 @@ pool = "all"
 
 [admin]
 enabled = false
+# Unix socket for the Admin API (default local transport; mode 0600,
+# so only the daemon's UID can connect — no token needed). A system
+# daemon uses /run/wpmulti/wpmulti.sock.
+socket = "/run/wpmulti/wpmulti.sock"
+# TCP is opt-in; a token is required on TCP, loopback included.
 bind = "127.0.0.1:9090"
 # auth_token = "change-me"
 

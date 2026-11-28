@@ -25,8 +25,8 @@ pub use commands::{
                   wpmulti validate -d ./confs\n  \
                   wpmulti run -d ./confs\n  \
                   wpmulti run -c wpmulti.toml\n  \
-                  wpmulti top --admin-url http://127.0.0.1:9090\n  \
-                  wpmulti status --admin-url http://127.0.0.1:9090\n\n\
+                  wpmulti top\n  \
+                  wpmulti status\n\n\
                   PROXY USAGE:\n  \
                   Per-tunnel default ports : SOCKS5 10000+N, HTTP 20000+N\n  \
                   Shared port routing      : username = <tunnel_id> | auto | random | round-robin | least-conn\n  \
@@ -54,12 +54,17 @@ pub enum Commands {
         dir: Option<PathBuf>,
     },
     /// Monitor a running daemon's tunnels, connections and logs (reads the
-    /// daemon through its Admin API; a loopback Admin API needs no token)
-    #[clap(after_help = "EXAMPLE:\n  wpmulti top --admin-url http://127.0.0.1:9090")]
+    /// daemon through its Admin API over its Unix socket by default; a
+    /// TCP Admin API needs a token)
+    #[clap(
+        after_help = "EXAMPLES:\n  wpmulti top\n  wpmulti top --admin-url unix:///run/user/1000/wpmulti.sock\n  wpmulti top --admin-url http://127.0.0.1:9090"
+    )]
     Top {
-        /// Admin API URL to connect to (e.g. http://127.0.0.1:9090)
-        #[clap(long, default_value = "http://127.0.0.1:9090")]
-        admin_url: String,
+        /// Admin API endpoint to connect to: `unix://<socket path>` or
+        /// `http://127.0.0.1:9090` for a TCP Admin API (needs a token).
+        /// With none, the default Unix socket is used.
+        #[clap(long)]
+        admin_url: Option<String>,
 
         /// Path to a file holding the bearer authentication token for
         /// a protected Admin API (first line, trimmed). The token is
@@ -84,11 +89,15 @@ pub enum Commands {
         dir: Option<PathBuf>,
     },
     /// Query daemon status from Admin API and print to stdout
-    #[clap(after_help = "EXAMPLE:\n  wpmulti status --admin-url http://127.0.0.1:9090")]
+    #[clap(
+        after_help = "EXAMPLES:\n  wpmulti status\n  wpmulti status --admin-url http://127.0.0.1:9090"
+    )]
     Status {
-        /// Admin API URL to connect to (e.g. http://127.0.0.1:9090)
-        #[clap(long, default_value = "http://127.0.0.1:9090")]
-        admin_url: String,
+        /// Admin API endpoint to connect to: `unix://<socket path>` or
+        /// `http://127.0.0.1:9090` for a TCP Admin API (needs a token).
+        /// With none, the default Unix socket is used.
+        #[clap(long)]
+        admin_url: Option<String>,
 
         /// Path to a file holding the bearer authentication token for
         /// a protected Admin API (first line, trimmed). The token is
@@ -131,9 +140,11 @@ pub enum Commands {
         /// Target tunnel(s): name, 1-based index, range (1-200), comma list, or 'all'
         target: String,
 
-        /// Admin API URL to connect to (e.g. http://127.0.0.1:9090)
-        #[clap(long, default_value = "http://127.0.0.1:9090")]
-        admin_url: String,
+        /// Admin API endpoint to connect to: `unix://<socket path>` or
+        /// `http://127.0.0.1:9090` for a TCP Admin API (needs a token).
+        /// With none, the default Unix socket is used.
+        #[clap(long)]
+        admin_url: Option<String>,
 
         /// Path to a file holding the bearer authentication token for
         /// a protected Admin API (first line, trimmed). The token is
@@ -154,9 +165,11 @@ pub enum Commands {
         /// Target tunnel(s): name, 1-based index, range (1-200), comma list, or 'all'
         target: String,
 
-        /// Admin API URL to connect to (e.g. http://127.0.0.1:9090)
-        #[clap(long, default_value = "http://127.0.0.1:9090")]
-        admin_url: String,
+        /// Admin API endpoint to connect to: `unix://<socket path>` or
+        /// `http://127.0.0.1:9090` for a TCP Admin API (needs a token).
+        /// With none, the default Unix socket is used.
+        #[clap(long)]
+        admin_url: Option<String>,
 
         /// Path to a file holding the bearer authentication token for
         /// a protected Admin API (first line, trimmed). The token is
@@ -221,6 +234,25 @@ pub(crate) fn resolve_admin_token(
     )
 }
 
+/// Resolve the Admin API endpoint for `top`/`status`/`disable`/
+/// `enable`: an explicit `--admin-url` is used as given (`http://` or
+/// `unix://`); with none, the default Unix socket is used, so the
+/// commands just work against a daemon started with defaults.
+pub(crate) fn resolve_admin_endpoint_url(admin_url: Option<String>) -> Result<String, String> {
+    match admin_url {
+        Some(url) => {
+            crate::tui::app::parse_admin_endpoint(&url)?;
+            Ok(url)
+        }
+        None => commands::resolve_admin_socket_path(None).map_or_else(
+            || {
+                Err("cannot determine the default Admin API socket path: set $XDG_RUNTIME_DIR or $HOME, or pass --admin-url".to_string())
+            },
+            |path| Ok(format!("unix://{}", path.display())),
+        ),
+    }
+}
+
 /// Parse arguments and execute the selected subcommand.
 pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -248,7 +280,13 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Top {
             admin_url,
             auth_token_file,
-        } => cmd_top(admin_url, resolve_admin_token(auth_token_file, env_token)?).await,
+        } => {
+            cmd_top(
+                resolve_admin_endpoint_url(admin_url)?,
+                resolve_admin_token(auth_token_file, env_token)?,
+            )
+            .await
+        }
         Commands::Validate { config, dir } => {
             cmd_validate(config, dir)?;
             Ok(())
@@ -257,7 +295,11 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             admin_url,
             auth_token_file,
         } => {
-            cmd_status(admin_url, resolve_admin_token(auth_token_file, env_token)?).await?;
+            cmd_status(
+                resolve_admin_endpoint_url(admin_url)?,
+                resolve_admin_token(auth_token_file, env_token)?,
+            )
+            .await?;
             Ok(())
         }
         Commands::Probe {
@@ -282,7 +324,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             cmd_toggle_tunnels(
                 target,
                 true,
-                admin_url,
+                resolve_admin_endpoint_url(admin_url)?,
                 resolve_admin_token(auth_token_file, env_token)?,
             )
             .await
@@ -295,7 +337,7 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             cmd_toggle_tunnels(
                 target,
                 false,
-                admin_url,
+                resolve_admin_endpoint_url(admin_url)?,
                 resolve_admin_token(auth_token_file, env_token)?,
             )
             .await

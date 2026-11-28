@@ -576,14 +576,27 @@ const fn default_false() -> bool {
 }
 
 /// Admin HTTP REST API section `[admin]`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminSettings {
     #[serde(default = "default_false")]
     pub enabled: bool,
 
-    #[serde(default = "default_admin_bind")]
-    pub bind: SocketAddr,
+    /// TCP bind address for the Admin API. `None` (the default) means
+    /// no TCP listener: the API is only reachable over its Unix socket
+    /// (see `socket`). Set this to opt into TCP — a token is required
+    /// on TCP, loopback included (audit run-3 #12).
+    #[serde(default)]
+    pub bind: Option<SocketAddr>,
+
+    /// Unix socket path for the Admin API. `None` (the default) means
+    /// the resolved default path (`$XDG_RUNTIME_DIR/wpmulti.sock`,
+    /// else `/run/user/<uid>/wpmulti.sock`, else
+    /// `$HOME/.wpmulti/wpmulti.sock`). The socket file is created
+    /// mode 0600, so only the daemon's UID can connect — no token is
+    /// needed over the socket.
+    #[serde(default)]
+    pub socket: Option<PathBuf>,
 
     #[serde(default)]
     pub auth_token: Option<String>,
@@ -594,25 +607,12 @@ impl std::fmt::Debug for AdminSettings {
         f.debug_struct("AdminSettings")
             .field("enabled", &self.enabled)
             .field("bind", &self.bind)
+            .field("socket", &self.socket)
             .field(
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
             .finish()
-    }
-}
-
-const fn default_admin_bind() -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090)
-}
-
-impl Default for AdminSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            bind: default_admin_bind(),
-            auth_token: None,
-        }
     }
 }
 
@@ -824,28 +824,39 @@ impl MainConfig {
     }
 
     /// Validate the admin bind address (when enabled) and reserve it for conflict checks.
+    /// A missing TCP `bind` means no TCP listener (socket only), so
+    /// only a configured `bind` is validated and reserved.
     fn validate_admin_bind(&self, bound_addrs: &mut Vec<SocketAddr>) -> Result<(), ConfigError> {
         if !self.admin.enabled {
             return Ok(());
-        }
-        if self.admin.bind.port() == 0 {
-            return Err(ConfigError::Validation(
-                "admin.bind cannot use port 0 when admin is enabled".into(),
-            ));
         }
         if self.admin.auth_token.as_deref() == Some("") {
             return Err(ConfigError::Validation(
                 "admin.auth_token cannot be an empty string".into(),
             ));
         }
-        if !self.admin.bind.ip().is_loopback()
-            && self.admin.auth_token.as_deref().is_none_or(str::is_empty)
+        if let Some(socket) = &self.admin.socket
+            && !socket.is_absolute()
         {
             return Err(ConfigError::Validation(
-                "admin.auth_token is required when admin.bind is not a loopback address".into(),
+                "admin.socket must be an absolute path".into(),
             ));
         }
-        bound_addrs.push(self.admin.bind);
+        if let Some(bind) = self.admin.bind {
+            if bind.port() == 0 {
+                return Err(ConfigError::Validation(
+                    "admin.bind cannot use port 0 when admin is enabled".into(),
+                ));
+            }
+            if !bind.ip().is_loopback()
+                && self.admin.auth_token.as_deref().is_none_or(str::is_empty)
+            {
+                return Err(ConfigError::Validation(
+                    "admin.auth_token is required when admin.bind is not a loopback address".into(),
+                ));
+            }
+            bound_addrs.push(bind);
+        }
         Ok(())
     }
 
@@ -1065,12 +1076,13 @@ impl MainConfig {
                 }
             }
             if self.admin.enabled
-                && self.admin.bind.port() == port_a
-                && Self::ips_overlap(a.bind.ip(), self.admin.bind.ip())
+                && let Some(admin_bind) = self.admin.bind
+                && admin_bind.port() == port_a
+                && Self::ips_overlap(a.bind.ip(), admin_bind.ip())
             {
                 return Err(ConfigError::Validation(format!(
                     "shared_listener '{}' ({}) conflicts with admin.bind ({})",
-                    a.name, a.bind, self.admin.bind
+                    a.name, a.bind, admin_bind
                 )));
             }
         }
@@ -1123,12 +1135,12 @@ impl MainConfig {
             }
         }
         if self.admin.enabled
-            && self.admin.bind.port() == port
-            && Self::ips_overlap(ded_ip, self.admin.bind.ip())
+            && let Some(admin_bind) = self.admin.bind
+            && admin_bind.port() == port
+            && Self::ips_overlap(ded_ip, admin_bind.ip())
         {
             return Err(ConfigError::Validation(format!(
-                "{label} ({ded_ip}:{port}) conflicts with admin.bind ({})",
-                self.admin.bind
+                "{label} ({ded_ip}:{port}) conflicts with admin.bind ({admin_bind})"
             )));
         }
         Ok(())

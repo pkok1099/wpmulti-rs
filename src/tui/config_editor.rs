@@ -73,6 +73,7 @@ pub enum ConfigField {
     SharedListeners,
     AdminEnabled,
     AdminBind,
+    AdminSocket,
     AdminAuthToken,
     TuiRefreshRateMs,
     TuiDefaultSort,
@@ -87,7 +88,7 @@ pub enum ConfigField {
 
 impl ConfigField {
     /// Ordered list of all configuration rows rendered in the TUI Config tab.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::GlobalConfigDir,
         Self::GlobalBindAddress,
         Self::GlobalLogLevel,
@@ -107,6 +108,7 @@ impl ConfigField {
         Self::SharedListeners,
         Self::AdminEnabled,
         Self::AdminBind,
+        Self::AdminSocket,
         Self::AdminAuthToken,
         Self::TuiRefreshRateMs,
         Self::TuiDefaultSort,
@@ -149,6 +151,7 @@ impl ConfigField {
             Self::SharedListeners => "shared_listener",
             Self::AdminEnabled => "admin.enabled",
             Self::AdminBind => "admin.bind",
+            Self::AdminSocket => "admin.socket",
             Self::AdminAuthToken => "admin.auth_token",
             Self::TuiRefreshRateMs => "tui.refresh_rate_ms",
             Self::TuiDefaultSort => "tui.default_sort",
@@ -193,6 +196,7 @@ impl ConfigField {
             | Self::SharedListeners
             | Self::AdminEnabled
             | Self::AdminBind
+            | Self::AdminSocket
             | Self::AdminAuthToken => ConfigApplyScope::Restart,
         }
     }
@@ -242,6 +246,7 @@ impl ConfigField {
             Self::SharedListeners => a.shared_listeners != b.shared_listeners,
             Self::AdminEnabled => a.admin.enabled != b.admin.enabled,
             Self::AdminBind => a.admin.bind != b.admin.bind,
+            Self::AdminSocket => a.admin.socket != b.admin.socket,
             Self::AdminAuthToken => a.admin.auth_token != b.admin.auth_token,
             Self::TuiRefreshRateMs => a.tui.refresh_rate_ms != b.tui.refresh_rate_ms,
             Self::TuiDefaultSort => a.tui.default_sort != b.tui.default_sort,
@@ -307,6 +312,7 @@ impl ConfigField {
             Self::SharedListeners => to.shared_listeners.clone_from(&from.shared_listeners),
             Self::AdminEnabled => to.admin.enabled = from.admin.enabled,
             Self::AdminBind => to.admin.bind = from.admin.bind,
+            Self::AdminSocket => to.admin.socket.clone_from(&from.admin.socket),
             Self::AdminAuthToken => to.admin.auth_token.clone_from(&from.admin.auth_token),
             Self::TuiRefreshRateMs => to.tui.refresh_rate_ms = from.tui.refresh_rate_ms,
             Self::TuiDefaultSort => to.tui.default_sort = from.tui.default_sort,
@@ -353,7 +359,14 @@ impl ConfigField {
             Self::PerTunnelOverrides => format_overrides_summary(&cfg.per_tunnel.overrides),
             Self::SharedListeners => format_listeners_summary(&cfg.shared_listeners),
             Self::AdminEnabled => cfg.admin.enabled.to_string(),
-            Self::AdminBind => cfg.admin.bind.to_string(),
+            Self::AdminBind => cfg
+                .admin
+                .bind
+                .map_or_else(|| "<none>".to_string(), |bind| bind.to_string()),
+            Self::AdminSocket => cfg.admin.socket.as_ref().map_or_else(
+                || "<default>".to_string(),
+                |path| path.display().to_string(),
+            ),
             Self::AdminAuthToken => {
                 if cfg.admin.auth_token.is_some() {
                     "[SET]".to_string()
@@ -407,6 +420,7 @@ impl ConfigField {
             | Self::PerTunnelBaseHttpPort
             | Self::AdminEnabled
             | Self::AdminBind
+            | Self::AdminSocket
             | Self::TuiRefreshRateMs
             | Self::TuiDefaultSort
             | Self::HealthCheckThreshold
@@ -479,6 +493,7 @@ impl ConfigField {
             | Self::PerTunnelOverrides
             | Self::SharedListeners
             | Self::AdminBind
+            | Self::AdminSocket
             | Self::AdminAuthToken
             | Self::TuiRefreshRateMs
             | Self::HealthCheckThreshold
@@ -534,7 +549,11 @@ impl ConfigField {
             Self::PerTunnelOverrides => apply_overrides_json(cfg, trimmed),
             Self::SharedListeners => apply_listeners_json(cfg, trimmed),
             Self::AdminBind => {
-                cfg.admin.bind = parse_socket_addr(trimmed)?;
+                cfg.admin.bind = parse_optional_socket_addr(trimmed)?;
+                Ok(())
+            }
+            Self::AdminSocket => {
+                cfg.admin.socket = parse_socket_path(trimmed)?;
                 Ok(())
             }
             Self::AdminAuthToken => {
@@ -832,6 +851,28 @@ fn parse_socket_addr(trimmed: &str) -> Result<SocketAddr, String> {
     trimmed
         .parse()
         .map_err(|_| format!("Invalid socket address '{trimmed}'"))
+}
+
+/// Parse an optional socket address: empty means "unset" (`None`).
+fn parse_optional_socket_addr(trimmed: &str) -> Result<Option<SocketAddr>, String> {
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        parse_socket_addr(trimmed).map(Some)
+    }
+}
+
+/// Parse an Admin socket path: empty means "use the default path"
+/// (`None`); otherwise an absolute path is required.
+fn parse_socket_path(trimmed: &str) -> Result<Option<PathBuf>, String> {
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(format!("Socket path '{trimmed}' must be absolute"));
+    }
+    Ok(Some(path))
 }
 
 fn parse_usize(trimmed: &str) -> Result<usize, String> {

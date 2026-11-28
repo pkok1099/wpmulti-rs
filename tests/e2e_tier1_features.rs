@@ -1443,11 +1443,12 @@ async fn test_f12_admin_get_health_status() {
     config.per_tunnel.enabled = false;
     config.shared_listeners.clear();
     config.admin.enabled = true;
-    config.admin.bind = format!("127.0.0.1:{}", port).parse().unwrap();
+    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server = wpmulti::api::AdminServer::new(config.admin.bind, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap();
+    let server =
+        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     let client = AdminTestClient::new(bound, None);
     let health = client.get_health().await.unwrap();
@@ -1463,15 +1464,16 @@ async fn test_f12_admin_get_status_overview() {
     config.per_tunnel.enabled = false;
     config.shared_listeners.clear();
     config.admin.enabled = true;
-    config.admin.bind = format!("127.0.0.1:{}", port).parse().unwrap();
+    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
 
     let tunnels = vec![
         load_tunnel_config_from_str("t-1", &make_valid_wg_conf()).unwrap(),
         load_tunnel_config_from_str("t-2", &make_valid_wg_conf()).unwrap(),
     ];
     let manager = Arc::new(TunnelManager::new(config.clone(), tunnels).unwrap());
-    let server = wpmulti::api::AdminServer::new(config.admin.bind, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap();
+    let server =
+        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     let client = AdminTestClient::new(bound, None);
     let status = client.get_status().await.unwrap();
@@ -1488,12 +1490,13 @@ async fn test_f12_admin_get_tunnels_list() {
     config.per_tunnel.enabled = false;
     config.shared_listeners.clear();
     config.admin.enabled = true;
-    config.admin.bind = format!("127.0.0.1:{}", port).parse().unwrap();
+    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
 
     let tunnels = vec![load_tunnel_config_from_str("listed-tun", &make_valid_wg_conf()).unwrap()];
     let manager = Arc::new(TunnelManager::new(config.clone(), tunnels).unwrap());
-    let server = wpmulti::api::AdminServer::new(config.admin.bind, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap();
+    let server =
+        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     let client = AdminTestClient::new(bound, None);
     let list = client.list_tunnels(None).await.unwrap();
@@ -1512,12 +1515,13 @@ async fn test_f12_admin_activate_and_suspend_endpoints() {
     config.per_tunnel.enabled = false;
     config.shared_listeners.clear();
     config.admin.enabled = true;
-    config.admin.bind = format!("127.0.0.1:{}", port).parse().unwrap();
+    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
 
     let tunnels = vec![load_tunnel_config_from_str("ctrl-tun", &make_valid_wg_conf()).unwrap()];
     let manager = Arc::new(TunnelManager::new(config.clone(), tunnels).unwrap());
-    let server = wpmulti::api::AdminServer::new(config.admin.bind, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap();
+    let server =
+        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     let client = AdminTestClient::new(bound, None);
 
@@ -1541,7 +1545,7 @@ async fn test_f12_admin_prometheus_metrics_exposition() {
     config.per_tunnel.enabled = false;
     config.shared_listeners.clear();
     config.admin.enabled = true;
-    config.admin.bind = format!("127.0.0.1:{}", port).parse().unwrap();
+    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
 
     let t = load_tunnel_config_from_str("metric-tun", &make_valid_wg_conf()).unwrap();
     let manager = Arc::new(TunnelManager::new(config.clone(), vec![t]).unwrap());
@@ -1549,8 +1553,9 @@ async fn test_f12_admin_prometheus_metrics_exposition() {
     entry.stats.rx_bytes.store(2048, Ordering::SeqCst);
     entry.stats.tx_bytes.store(1024, Ordering::SeqCst);
 
-    let server = wpmulti::api::AdminServer::new(config.admin.bind, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap();
+    let server =
+        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     let client = AdminTestClient::new(bound, None);
     let rx_val = client

@@ -1106,16 +1106,17 @@ async fn test_f12_bnd_admin_loopback_requires_bearer_token() {
     let port = allocate_ephemeral_port();
     let mut config = MainConfig::default();
     config.admin.enabled = true;
-    config.admin.bind = format!("127.0.0.1:{}", port).parse().unwrap();
+    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
     config.admin.auth_token = Some("secure_secret_token".to_string());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
     let server = wpmulti::api::AdminServer::new(
         config.admin.bind,
+        None,
         Arc::clone(&manager),
         config.admin.auth_token,
     );
-    let bound = server.start().await.unwrap();
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     let client = AdminTestClient::new(bound, None);
     let res = client.get_health().await;
@@ -1133,16 +1134,17 @@ async fn test_f12_bnd_admin_invalid_bearer_token_returns_401() {
     let port = allocate_ephemeral_port();
     let mut config = MainConfig::default();
     config.admin.enabled = true;
-    config.admin.bind = format!("127.0.0.1:{}", port).parse().unwrap();
+    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
     config.admin.auth_token = Some("secure_secret_token".to_string());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
     let server = wpmulti::api::AdminServer::new(
         config.admin.bind,
+        None,
         Arc::clone(&manager),
         config.admin.auth_token,
     );
-    let bound = server.start().await.unwrap();
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     let client = AdminTestClient::new(bound, Some("wrong_token".to_string()));
     let res = client.get_health().await;
@@ -1156,11 +1158,12 @@ async fn test_f12_bnd_admin_non_existent_route_returns_404() {
     let port = allocate_ephemeral_port();
     let mut config = MainConfig::default();
     config.admin.enabled = true;
-    config.admin.bind = format!("127.0.0.1:{}", port).parse().unwrap();
+    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server = wpmulti::api::AdminServer::new(config.admin.bind, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap();
+    let server =
+        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     let mut stream = tokio::net::TcpStream::connect(bound).await.unwrap();
     stream
@@ -1182,11 +1185,12 @@ async fn test_f12_bnd_admin_get_non_existent_tunnel_returns_404() {
     let port = allocate_ephemeral_port();
     let mut config = MainConfig::default();
     config.admin.enabled = true;
-    config.admin.bind = format!("127.0.0.1:{}", port).parse().unwrap();
+    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server = wpmulti::api::AdminServer::new(config.admin.bind, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap();
+    let server =
+        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     let client = AdminTestClient::new(bound, None);
     let res = client.get_tunnel("ghost_id").await;
@@ -1200,11 +1204,12 @@ async fn test_f12_bnd_admin_metric_not_found() {
     let port = allocate_ephemeral_port();
     let mut config = MainConfig::default();
     config.admin.enabled = true;
-    config.admin.bind = format!("127.0.0.1:{}", port).parse().unwrap();
+    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server = wpmulti::api::AdminServer::new(config.admin.bind, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap();
+    let server =
+        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     let client = AdminTestClient::new(bound, None);
     let res = client.get_metric_value("non_existent_metric", &[]).await;

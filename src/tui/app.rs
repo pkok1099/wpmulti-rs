@@ -190,6 +190,46 @@ pub(crate) fn parse_admin_http_url(admin_url: &str) -> Result<String, String> {
     }
 }
 
+/// One Admin API endpoint: plain HTTP over loopback TCP, or HTTP over
+/// the daemon's Unix socket (`unix://<absolute path>`). A socket
+/// endpoint needs no token: the socket file (mode 0600, daemon's UID)
+/// is the authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AdminEndpoint {
+    Tcp(String),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+/// Parse an Admin API endpoint: `http://host[:port]` (loopback only)
+/// or `unix://<absolute socket path>`.
+pub(crate) fn parse_admin_endpoint(admin_url: &str) -> Result<AdminEndpoint, String> {
+    let url = admin_url.trim();
+    if let Some(path) = url.strip_prefix("unix://") {
+        #[cfg(unix)]
+        {
+            if path.is_empty() {
+                return Err("Unix socket Admin API URL has an empty path".to_string());
+            }
+            let path_buf = PathBuf::from(path);
+            if !path_buf.is_absolute() {
+                return Err(format!(
+                    "Unix socket Admin API path '{path}' must be absolute"
+                ));
+            }
+            return Ok(AdminEndpoint::Unix(path_buf));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            return Err(
+                "Unix socket Admin API endpoints are not supported on this platform".to_string(),
+            );
+        }
+    }
+    parse_admin_http_url(url).map(AdminEndpoint::Tcp)
+}
+
 /// True when `authority` (`host[:port]`, `[v6]:port`) names a loopback
 /// host: `localhost`, `127.0.0.0/8`, or `::1`.
 fn is_loopback_admin_host(authority: &str) -> bool {
@@ -220,8 +260,7 @@ pub(crate) async fn admin_http_request_with_body(
     auth_token: Option<&str>,
     body_bytes: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
-    const MAX_ADMIN_RESP_BYTES: u64 = 8 * 1024 * 1024;
-    let host_port = parse_admin_http_url(admin_url)?;
+    let endpoint = parse_admin_endpoint(admin_url)?;
     validate_http_request_path(path)?;
     if let Some(tok) = auth_token
         && tok.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
@@ -230,13 +269,76 @@ pub(crate) async fn admin_http_request_with_body(
     }
 
     let io_timeout = Duration::from_secs(10);
-    let mut stream = tokio::time::timeout(io_timeout, tokio::net::TcpStream::connect(&host_port))
-        .await
-        .map_err(|_| format!("Timed out connecting to Admin API at '{admin_url}'"))?
-        .map_err(|e| format!("Failed to connect to Admin API at '{admin_url}': {e}"))?;
+    match endpoint {
+        AdminEndpoint::Tcp(host_port) => {
+            let stream =
+                tokio::time::timeout(io_timeout, tokio::net::TcpStream::connect(&host_port))
+                    .await
+                    .map_err(|_| format!("Timed out connecting to Admin API at '{admin_url}'"))?
+                    .map_err(|e| format!("Failed to connect to Admin API at '{admin_url}': {e}"))?;
+            admin_http_exchange(
+                stream,
+                AdminExchange {
+                    host: &host_port,
+                    method,
+                    path,
+                    auth_token,
+                    body_bytes,
+                    io_timeout,
+                },
+            )
+            .await
+        }
+        #[cfg(unix)]
+        AdminEndpoint::Unix(sock_path) => {
+            let stream =
+                tokio::time::timeout(io_timeout, tokio::net::UnixStream::connect(&sock_path))
+                    .await
+                    .map_err(|_| format!("Timed out connecting to Admin API at '{admin_url}'"))?
+                    .map_err(|e| format!("Failed to connect to Admin API at '{admin_url}': {e}"))?;
+            // No token over the socket: the socket file itself is the
+            // authentication, so no `Authorization` header is sent.
+            admin_http_exchange(
+                stream,
+                AdminExchange {
+                    host: "localhost",
+                    method,
+                    path,
+                    auth_token: None,
+                    body_bytes,
+                    io_timeout,
+                },
+            )
+            .await
+        }
+    }
+}
 
-    let mut req = format!("{method} {path} HTTP/1.0\r\nHost: {host_port}\r\n");
-    if let Some(payload) = body_bytes {
+/// Parameters for one Admin API HTTP exchange over an already-open
+/// stream, grouped so the exchange stays under the argument limit.
+struct AdminExchange<'a> {
+    host: &'a str,
+    method: &'a str,
+    path: &'a str,
+    auth_token: Option<&'a str>,
+    body_bytes: Option<&'a [u8]>,
+    io_timeout: Duration,
+}
+
+/// Send one HTTP/1.1 request over an already-connected Admin API
+/// stream and return the response body, validating the status code.
+/// `host` is the `Host` header value; `auth_token` is sent as a
+/// `Bearer` token when present (never for Unix socket endpoints).
+async fn admin_http_exchange<S>(mut stream: S, params: AdminExchange<'_>) -> Result<Vec<u8>, String>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    const MAX_ADMIN_RESP_BYTES: u64 = 8 * 1024 * 1024;
+    let mut req = format!(
+        "{} {} HTTP/1.0\r\nHost: {}\r\n",
+        params.method, params.path, params.host
+    );
+    if let Some(payload) = params.body_bytes {
         let _ = std::fmt::Write::write_fmt(
             &mut req,
             format_args!(
@@ -244,7 +346,7 @@ pub(crate) async fn admin_http_request_with_body(
                 payload.len()
             ),
         );
-    } else if method == "POST" {
+    } else if params.method == "POST" {
         // A bodiless POST still declares `application/json`: the Admin
         // API requires that content type on every state-changing POST
         // (CSRF guard — a cross-origin simple request cannot carry it),
@@ -253,25 +355,25 @@ pub(crate) async fn admin_http_request_with_body(
     } else {
         // No body and not POST: no Content-Length header.
     }
-    if let Some(token) = auth_token {
+    if let Some(token) = params.auth_token {
         let _ =
             std::fmt::Write::write_fmt(&mut req, format_args!("Authorization: Bearer {token}\r\n"));
     }
     req.push_str("Connection: close\r\n\r\n");
 
     let mut wire = req.into_bytes();
-    if let Some(payload) = body_bytes {
+    if let Some(payload) = params.body_bytes {
         wire.extend_from_slice(payload);
     }
 
-    tokio::time::timeout(io_timeout, stream.write_all(&wire))
+    tokio::time::timeout(params.io_timeout, stream.write_all(&wire))
         .await
         .map_err(|_| "Timed out writing Admin API request".to_string())?
         .map_err(|e| format!("Write failed: {e}"))?;
 
     let mut resp_buf = Vec::new();
     tokio::time::timeout(
-        io_timeout,
+        params.io_timeout,
         AsyncReadExt::take(stream, MAX_ADMIN_RESP_BYTES + 1).read_to_end(&mut resp_buf),
     )
     .await

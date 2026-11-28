@@ -3,7 +3,7 @@ members = ["crates/wpmulti-uniffi"]
 
 [package]
 name = "wpmulti"
-version = "0.2.16-beta"
+version = "0.2.18-beta"
 edition = "2024"
 rust-version = "1.100"
 license = "MPL-2.0"
@@ -26,9 +26,9 @@ name = "performance"
 harness = false
 
 [dependencies]
-gotatun = { git = "https://github.com/mullvad/gotatun", rev = "e95ba9693c15c9063a8c0293d9cbc67aef15eb1d", features = ["device"], default-features = false }
-gotatun-crypto = { git = "https://github.com/mullvad/gotatun", rev = "e95ba9693c15c9063a8c0293d9cbc67aef15eb1d" }
-gotatun-packet = { git = "https://github.com/mullvad/gotatun", rev = "e95ba9693c15c9063a8c0293d9cbc67aef15eb1d" }
+gotatun = { git = "https://github.com/pkok1099/gotatun", rev = "e95ba9693c15c9063a8c0293d9cbc67aef15eb1d", features = ["device"], default-features = false }
+gotatun-crypto = { git = "https://github.com/pkok1099/gotatun", rev = "e95ba9693c15c9063a8c0293d9cbc67aef15eb1d" }
+gotatun-packet = { git = "https://github.com/pkok1099/gotatun", rev = "e95ba9693c15c9063a8c0293d9cbc67aef15eb1d" }
 tokio = { version = "1.43.0", features = ["full"] }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets", "reusable_secrets", "serde"] }
 ipnetwork = { version = "0.21.1", features = ["serde"] }
