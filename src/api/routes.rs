@@ -605,27 +605,37 @@ pub async fn handle_admin_request(
     auth_token: Option<&str>,
     uptime_secs: u64,
 ) -> HttpResponse {
-    handle_admin_request_with_peer(req, manager, auth_token, uptime_secs, None).await
+    handle_admin_request_with_peer(req, manager, auth_token, uptime_secs, None, false).await
 }
 
 /// Core routing function for incoming Admin REST API requests with
 /// the peer IP for failed-attempt accounting; `None` skips limiting.
+///
+/// `trusted_local` is true only for connections that arrived over the
+/// daemon's Unix socket: the socket file is mode 0600 and owned by the
+/// daemon's UID, so only that UID can connect, and that identity is
+/// the authentication — neither the Host check nor the token gate
+/// applies. TCP connections are never trusted, loopback included
+/// (audit run-3 #12).
 pub async fn handle_admin_request_with_peer(
     req: &HttpRequest,
     manager: &Arc<TunnelManager>,
     auth_token: Option<&str>,
     uptime_secs: u64,
     peer_ip: Option<IpAddr>,
+    trusted_local: bool,
 ) -> HttpResponse {
-    if auth_token.is_none()
-        && let Some(host) = req.headers.get("host")
-        && !is_allowed_unauthenticated_host(host)
-    {
-        return HttpResponse::forbidden("Invalid Host header for unauthenticated Admin API");
-    }
+    if !trusted_local {
+        if auth_token.is_none()
+            && let Some(host) = req.headers.get("host")
+            && !is_allowed_unauthenticated_host(host)
+        {
+            return HttpResponse::forbidden("Invalid Host header for unauthenticated Admin API");
+        }
 
-    if let Err(response) = admin_auth_gate(req, auth_token, peer_ip) {
-        return response;
+        if let Err(response) = admin_auth_gate(req, auth_token, peer_ip) {
+            return response;
+        }
     }
 
     let method = req.method.as_str();

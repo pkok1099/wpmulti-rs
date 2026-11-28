@@ -319,6 +319,61 @@ pub(crate) fn discover_default_config_in(
         })
 }
 
+/// Default Admin API Unix socket path when `[admin] socket` is not set:
+/// `$XDG_RUNTIME_DIR/wpmulti.sock`, else `/run/user/<uid>/wpmulti.sock`
+/// when that directory exists, else `$HOME/.wpmulti/wpmulti.sock`.
+/// `None` when no location can be determined (no `HOME`, no usable
+/// `XDG_RUNTIME_DIR`, no `/run/user/<uid>`): the caller must fail with
+/// a clear error telling the operator to set `[admin] socket` explicitly.
+#[cfg(unix)]
+pub(crate) fn resolve_admin_socket_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    resolve_admin_socket_path_in(
+        explicit,
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        process_uid().and_then(run_user_dir),
+    )
+}
+
+/// Non-Unix platforms have no Unix sockets: only an explicit path is usable.
+#[cfg(not(unix))]
+pub(crate) fn resolve_admin_socket_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    explicit.map(Path::to_path_buf)
+}
+
+/// Testable core of [`resolve_admin_socket_path`]: `xdg_runtime_dir` /
+/// `home` are the environment values (or `None` when unset), and
+/// `run_user_dir` is the `/run/user/<uid>` directory when it exists.
+pub(crate) fn resolve_admin_socket_path_in(
+    explicit: Option<&Path>,
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    run_user_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return Some(path.to_path_buf());
+    }
+    if let Some(xdg) = xdg_runtime_dir {
+        let base = PathBuf::from(xdg);
+        if !xdg.is_empty() && base.is_absolute() {
+            return Some(base.join("wpmulti.sock"));
+        }
+    }
+    if let Some(dir) = run_user_dir {
+        return Some(dir.join("wpmulti.sock"));
+    }
+    let home = PathBuf::from(home?);
+    Some(home.join(".wpmulti").join("wpmulti.sock"))
+}
+
+/// The `/run/user/<uid>` directory when it exists (created by the
+/// login session); `None` otherwise.
+#[cfg(unix)]
+fn run_user_dir(uid: u32) -> Option<PathBuf> {
+    let dir = PathBuf::from(format!("/run/user/{uid}"));
+    dir.is_dir().then_some(dir)
+}
+
 /// Absolute path of the per-user config file:
 /// `$XDG_CONFIG_HOME/wpmulti/wpmulti.toml` when `XDG_CONFIG_HOME` names
 /// an absolute directory, otherwise `$HOME/.config/wpmulti/wpmulti.toml`.
@@ -379,6 +434,50 @@ fn load_tunnels_for_run(config_dir: &Path) -> Result<Vec<TunnelConfig>, String> 
         ));
     }
     Ok(partial.configs)
+}
+
+/// Start the Admin API server for `run`: the Unix socket is the
+/// default local transport (resolved from `[admin] socket`, else the
+/// default path), while TCP is opt-in via `[admin] bind` and keeps its
+/// token requirement. `None` when `[admin] enabled` is false.
+async fn start_admin_server(
+    config: &MainConfig,
+    manager: &Arc<TunnelManager>,
+) -> Result<Option<AdminServer>, Box<dyn std::error::Error>> {
+    if !config.admin.enabled {
+        return Ok(None);
+    }
+    let socket_path = resolve_admin_socket_path(config.admin.socket.as_deref()).ok_or_else(
+        || {
+            "cannot determine the Admin API socket path: set $XDG_RUNTIME_DIR or $HOME, or set [admin] socket explicitly".to_string()
+        },
+    )?;
+    let srv = AdminServer::new(
+        config.admin.bind,
+        Some(socket_path),
+        Arc::clone(manager),
+        config.admin.auth_token.clone(),
+    );
+    let listen = srv.start().await?;
+    match (&listen.tcp, &listen.socket) {
+        (Some(addr), Some(path)) => {
+            tracing::info!(
+                "Admin API listening on unix socket {} and http://{}",
+                path.display(),
+                addr
+            );
+        }
+        (None, Some(path)) => {
+            tracing::info!("Admin API listening on unix socket {}", path.display());
+        }
+        (Some(addr), None) => {
+            tracing::info!("Admin HTTP API listening on http://{addr}");
+        }
+        (None, None) => {
+            tracing::info!("Admin API enabled but no listener was configured");
+        }
+    }
+    Ok(Some(srv))
 }
 
 /// Execute the `wpmulti run` command: starts the multi-tunnel daemon.
@@ -461,18 +560,7 @@ pub async fn cmd_run(
     }
     init_logging(config.global.log_level, &tui_log_buffer);
 
-    let admin_server = if config.admin.enabled {
-        let srv = AdminServer::new(
-            config.admin.bind,
-            Arc::clone(&manager),
-            config.admin.auth_token.clone(),
-        );
-        let bound = srv.start().await?;
-        tracing::info!("Admin HTTP API listening on http://{}", bound);
-        Some(srv)
-    } else {
-        None
-    };
+    let admin_server = start_admin_server(&config, &manager).await?;
 
     if let Err(e) = manager.start().await {
         graceful_shutdown(&manager, admin_server.as_ref(), Duration::from_secs(1)).await;

@@ -465,11 +465,17 @@ async fn test_pairwise_f12_admin_api_and_f11_lifecycle_control() {
 
     let manager = Arc::new(TunnelManager::new(config, vec![conf]).unwrap());
     let server = AdminServer::new(
-        "127.0.0.1:0".parse().unwrap(),
+        Some("127.0.0.1:0".parse().unwrap()),
+        None,
         Arc::clone(&manager),
         Some("adm_secret".to_string()),
     );
-    let bound = server.start().await.expect("admin server start");
+    let bound = server
+        .start()
+        .await
+        .expect("admin server start")
+        .tcp
+        .expect("tcp bound");
     let client = AdminTestClient::new(bound, Some("adm_secret".to_string()));
 
     // Verify initially dormant
@@ -521,8 +527,13 @@ async fn test_pairwise_f12_admin_api_and_f2_hot_reload() {
     assert_eq!(tunnels.len(), 1);
 
     let manager = Arc::new(TunnelManager::new(cfg, tunnels).unwrap());
-    let server = AdminServer::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap();
+    let server = AdminServer::new(
+        Some("127.0.0.1:0".parse().unwrap()),
+        None,
+        Arc::clone(&manager),
+        None,
+    );
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
     let client = AdminTestClient::new(bound, None);
 
     let status = client.get_status().await.unwrap();
@@ -563,8 +574,13 @@ async fn test_pairwise_f13_tui_and_f12_admin_metrics() {
     entry.stats.rx_bytes.store(1048576, Ordering::Relaxed);
     entry.stats.tx_bytes.store(2097152, Ordering::Relaxed);
 
-    let server = AdminServer::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap();
+    let server = AdminServer::new(
+        Some("127.0.0.1:0".parse().unwrap()),
+        None,
+        Arc::clone(&manager),
+        None,
+    );
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
     let client = AdminTestClient::new(bound, None);
 
     // Verify Prometheus metric export

@@ -55,3 +55,61 @@ Keep each module focused and single-purpose:
 - Avoid duplicate logic: extract shared helpers instead of copy-pasting blocks.
 - Keep docstrings accurate; comment *why* for non-obvious invariants, not *what*.
 - Every new feature or bugfix must add or update tests in the corresponding `tests.rs` or `tests/` integration suite.
+
+## 5. Behavioral Guidelines (Karpathy)
+
+Derived from Andrej Karpathy's observations on LLM coding pitfalls (https://github.com/multica-ai/andrej-karpathy-skills). These bias toward caution over speed; for trivial tasks, use judgment.
+
+### 5.1 Think Before Coding
+Don't assume. Don't hide confusion. Surface tradeoffs.
+- State assumptions explicitly. If uncertain, ask.
+- If multiple interpretations exist, present them — don't pick silently.
+- If a simpler approach exists, say so. Push back when warranted.
+- If something is unclear, stop. Name what's confusing. Ask.
+
+### 5.2 Simplicity First
+Minimum code that solves the problem. Nothing speculative.
+- No features beyond what was asked.
+- No abstractions for single-use code.
+- No "flexibility" or "configurability" that wasn't requested.
+- No error handling for impossible scenarios.
+- If you write 200 lines and it could be 50, rewrite it.
+- Ask: "Would a senior engineer say this is overcomplicated?" If yes, simplify.
+
+### 5.3 Surgical Changes
+Touch only what you must. Clean up only your own mess.
+- Don't "improve" adjacent code, comments, or formatting.
+- Don't refactor things that aren't broken.
+- Match existing style, even if you'd do it differently.
+- If you notice unrelated dead code, mention it — don't delete it.
+- Remove imports/variables/functions that YOUR changes made unused.
+- Don't remove pre-existing dead code unless asked.
+- The test: every changed line should trace directly to the user's request.
+
+### 5.4 Goal-Driven Execution
+Define success criteria. Loop until verified.
+- Transform tasks into verifiable goals: "Add validation" → "Write tests for invalid inputs, then make them pass"; "Fix the bug" → "Write a test that reproduces it, then make it pass"; "Refactor X" → "Ensure tests pass before and after".
+- For multi-step tasks, state a brief plan with a verification check per step.
+- Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
+
+## 6. Efficient Code (Ponytail)
+
+Write the laziest solution that actually works. Full skill: `~/workspace/custom-skills/local-ponytail/SKILL.md` (default intensity: full).
+
+The ladder — stop at the first rung that holds:
+1. Does this need to exist at all? Speculative need = skip it, say so in one line. (YAGNI)
+2. Already in this codebase? Reuse the existing helper, util, or pattern — look before you write.
+3. Stdlib does it? Use it.
+4. Native platform feature covers it? Use it.
+5. Already-installed dependency solves it? Use it. Never add a new dependency for what a few lines can do (`Cargo.toml` edits need the operator's permission anyway — see §2).
+6. Can it be one line? One line.
+7. Only then: the minimum code that works.
+
+Rules:
+- No unrequested abstractions: no interface with one implementation, no factory for one product, no config for a value that never changes.
+- No boilerplate, no scaffolding "for later". Deletion over addition. Boring over clever. Fewest files possible. Shortest working diff wins — but only after understanding the problem: read the code the change touches and trace the real flow first.
+- Bug fix = root cause, not symptom: fix once where all callers route through, not a guard in every caller.
+- Mark deliberate simplifications with a `ponytail:` comment naming the ceiling and upgrade path (e.g. `// ponytail: O(n) scan, hashmap if this grows`).
+- Code first, then at most three short lines: what was skipped, when to add it.
+
+Never simplify away: input validation at trust boundaries, error handling that prevents data loss, security measures, or anything explicitly requested. If the operator insists on the full version, build it.

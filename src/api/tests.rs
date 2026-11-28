@@ -497,11 +497,17 @@ async fn test_auth_token_unauthorized_and_authorized() {
 async fn test_admin_server_e2e_tcp() {
     let manager = create_test_manager();
     let server = AdminServer::new(
-        "127.0.0.1:0".parse().unwrap(),
+        Some("127.0.0.1:0".parse().unwrap()),
+        None,
         manager,
         Some("test_token".to_string()),
     );
-    let bound_addr = server.start().await.expect("server started");
+    let bound_addr = server
+        .start()
+        .await
+        .expect("server started")
+        .tcp
+        .expect("tcp bound");
 
     // Connect via raw TCP stream and issue GET /health with Bearer token
     let mut client = TcpStream::connect(bound_addr).await.expect("connect");
@@ -521,6 +527,88 @@ async fn test_admin_server_e2e_tcp() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn test_admin_server_unix_socket_serves_without_token() {
+    // The Unix socket is the default local transport: a client that
+    // reaches the daemon through the socket is authenticated by the
+    // socket file itself (mode 0600, daemon's UID), so no token is
+    // needed — even when a token is configured for TCP.
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::net::UnixStream;
+
+    let temp = tempfile::TempDir::new().expect("temp");
+    let sock_path = temp.path().join("wpmulti.sock");
+    let manager = create_test_manager();
+    let server = AdminServer::new(
+        None,
+        Some(sock_path.clone()),
+        manager,
+        Some("test_token".to_string()),
+    );
+    let listen = server.start().await.expect("server started");
+    assert_eq!(listen.tcp, None);
+    assert_eq!(listen.socket.as_deref(), Some(sock_path.as_path()));
+
+    let mode = std::fs::metadata(&sock_path)
+        .expect("socket file")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "socket file must be owner-only");
+
+    // GET /health over the socket with no Authorization header: 200.
+    let mut client = UnixStream::connect(&sock_path).await.expect("connect");
+    client
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp_buf = Vec::new();
+    client.read_to_end(&mut resp_buf).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_buf);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 200 OK"),
+        "socket request without token: {resp_str}"
+    );
+    assert!(resp_str.contains("\"status\":\"ok\""));
+
+    server.stop().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn test_admin_server_unix_socket_stale_removed_live_rejected() {
+    // A stale file at the socket path is removed on bind; a socket
+    // owned by a live daemon is never hijacked.
+    use std::os::unix::fs::FileTypeExt;
+
+    let temp = tempfile::TempDir::new().expect("temp");
+    let sock_path = temp.path().join("wpmulti.sock");
+
+    std::fs::write(&sock_path, b"stale").expect("write stale");
+    let manager = create_test_manager();
+    let server = AdminServer::new(None, Some(sock_path.clone()), manager, None);
+    let listen = server
+        .start()
+        .await
+        .expect("server started over stale file");
+    assert_eq!(listen.socket.as_deref(), Some(sock_path.as_path()));
+    assert!(
+        std::fs::symlink_metadata(&sock_path)
+            .expect("meta")
+            .file_type()
+            .is_socket(),
+        "stale file must be replaced by a socket"
+    );
+
+    let manager2 = create_test_manager();
+    let server2 = AdminServer::new(None, Some(sock_path.clone()), manager2, None);
+    let err = server2.start().await.expect_err("second bind must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn test_admin_server_loopback_requires_token() {
     // Run-3 finding #12: with an admin token configured, a loopback
     // client with no `Authorization` header must be rejected, exactly
@@ -529,11 +617,17 @@ async fn test_admin_server_loopback_requires_token() {
     // `WPMULTI_ADMIN_TOKEN` / `--auth-token` when one is configured.
     let manager = create_test_manager();
     let server = AdminServer::new(
-        "127.0.0.1:0".parse().unwrap(),
+        Some("127.0.0.1:0".parse().unwrap()),
+        None,
         manager,
         Some("test_token".to_string()),
     );
-    let bound_addr = server.start().await.expect("server started");
+    let bound_addr = server
+        .start()
+        .await
+        .expect("server started")
+        .tcp
+        .expect("tcp bound");
 
     // Loopback, no token at all: rejected.
     let resp_no_token = tcp_http_exchange(bound_addr, "GET", "/health", None, None).await;
@@ -591,8 +685,13 @@ async fn test_admin_server_loopback_requires_token() {
 #[tokio::test]
 async fn test_admin_server_content_length_limit() {
     let manager = create_test_manager();
-    let server = AdminServer::new("127.0.0.1:0".parse().unwrap(), manager, None);
-    let bound_addr = server.start().await.expect("server started");
+    let server = AdminServer::new(Some("127.0.0.1:0".parse().unwrap()), None, manager, None);
+    let bound_addr = server
+        .start()
+        .await
+        .expect("server started")
+        .tcp
+        .expect("tcp bound");
 
     let mut client = TcpStream::connect(bound_addr).await.expect("connect");
     let req = format!(
@@ -1193,8 +1292,8 @@ async fn test_metrics_requires_auth_and_sanitizes_control_labels() {
 #[tokio::test]
 async fn test_admin_server_rejects_oversized_headers() {
     let manager = create_test_manager();
-    let server = AdminServer::new("127.0.0.1:0".parse().unwrap(), manager, None);
-    let bound = server.start().await.unwrap();
+    let server = AdminServer::new(Some("127.0.0.1:0".parse().unwrap()), None, manager, None);
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     let mut stream = TcpStream::connect(bound).await.unwrap();
     let big_val = "A".repeat(70_000);
@@ -1258,7 +1357,7 @@ fn build_secret_test_config(conf_dir: &std::path::Path) -> MainConfig {
     cfg.global.config_dir = conf_dir.to_path_buf();
     cfg.per_tunnel.enabled = false;
     cfg.admin.enabled = true;
-    cfg.admin.bind = "0.0.0.0:9090".parse().expect("bind");
+    cfg.admin.bind = Some("0.0.0.0:9090".parse().expect("bind"));
     cfg.admin.auth_token = Some("adm-secret-01".to_string());
     cfg.shared_listeners = vec![
         SharedListenerSettings {
@@ -1322,11 +1421,13 @@ async fn test_post_config_preserves_placeholder_secrets_reorders_and_persists_to
     );
     manager.set_config_path(toml_path.clone());
     let server = AdminServer::new(
-        "127.0.0.1:0".parse().expect("addr"),
+        Some("127.0.0.1:0".parse().expect("addr")),
+        None,
         Arc::clone(&manager),
         Some("adm-secret-01".to_string()),
     );
-    let addr = server.start().await.expect("start admin");
+    let listen = server.start().await.expect("start admin");
+    let addr = listen.tcp.expect("tcp bound");
 
     let (status, get_body) =
         tcp_http_exchange(addr, "GET", "/config", Some("adm-secret-01"), None).await;
@@ -1417,7 +1518,7 @@ async fn test_post_config_validates_post_merge_and_rotates_new_secrets() {
     let no_secret_mgr = Arc::new(TunnelManager::new(MainConfig::default(), Vec::new()).expect("m"));
     let mut bad_payload = MainConfig::default();
     bad_payload.admin.enabled = true;
-    bad_payload.admin.bind = "0.0.0.0:9091".parse().expect("bind");
+    bad_payload.admin.bind = Some("0.0.0.0:9091".parse().expect("bind"));
     bad_payload.admin.auth_token = Some("[REDACTED]".to_string());
     let req_bad = HttpRequest {
         method: "POST".to_string(),
@@ -1447,11 +1548,17 @@ async fn test_post_config_validates_post_merge_and_rotates_new_secrets() {
     );
     manager.set_config_path(toml_path.clone());
     let server = AdminServer::new(
-        "127.0.0.1:0".parse().expect("addr"),
+        Some("127.0.0.1:0".parse().expect("addr")),
+        None,
         Arc::clone(&manager),
         Some("adm-secret-01".to_string()),
     );
-    let addr = server.start().await.expect("start admin");
+    let addr = server
+        .start()
+        .await
+        .expect("start admin")
+        .tcp
+        .expect("tcp bound");
 
     let mut rotated = manager.config_snapshot();
     rotated.admin.auth_token = Some("new-adm-tok-99".to_string());
@@ -1509,8 +1616,8 @@ async fn test_admin_server_per_ip_connection_cap() {
     // connection dropped, and freeing one slot must admit the next
     // (audit run-1, `admin-http-parse:slowloris-connection-slot-exhaustion`).
     let manager = create_test_manager();
-    let server = AdminServer::new("127.0.0.1:0".parse().unwrap(), manager, None);
-    let bound = server.start().await.unwrap();
+    let server = AdminServer::new(Some("127.0.0.1:0".parse().unwrap()), None, manager, None);
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     let mut holders = Vec::new();
     for _ in 0..8 {
@@ -1570,8 +1677,8 @@ async fn test_admin_global_slots_exhausted_by_8_distinct_slow_ips() {
     use tokio::net::TcpSocket;
 
     let manager = create_test_manager();
-    let server = AdminServer::new("127.0.0.1:0".parse().unwrap(), manager, None);
-    let bound = server.start().await.unwrap();
+    let server = AdminServer::new(Some("127.0.0.1:0".parse().unwrap()), None, manager, None);
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
 
     // 8 source addresses in 127/8 (all loopback on Linux) x 8
     // trickling connections each = 64 = MAX_ADMIN_CONNS. Each sends
@@ -1656,13 +1763,20 @@ async fn test_admin_auth_rate_limited_after_repeated_failures() {
             Some(token),
             10,
             Some(ip),
+            false,
         )
         .await;
         assert_eq!(resp.status, 401, "wrong token must be rejected with 401");
     }
-    let resp =
-        handle_admin_request_with_peer(&req_with_token(token), &manager, Some(token), 10, Some(ip))
-            .await;
+    let resp = handle_admin_request_with_peer(
+        &req_with_token(token),
+        &manager,
+        Some(token),
+        10,
+        Some(ip),
+        false,
+    )
+    .await;
     assert_eq!(
         resp.status, 429,
         "correct token from a blocked source must be rate-limited"
@@ -1673,6 +1787,7 @@ async fn test_admin_auth_rate_limited_after_repeated_failures() {
         Some(token),
         10,
         Some(other_ip),
+        false,
     )
     .await;
     assert_eq!(
@@ -1687,7 +1802,8 @@ async fn test_admin_auth_rate_limited_after_repeated_failures() {
         body: Vec::new(),
     };
     let resp =
-        handle_admin_request_with_peer(&req_no_token, &manager, Some(token), 10, Some(ip)).await;
+        handle_admin_request_with_peer(&req_no_token, &manager, Some(token), 10, Some(ip), false)
+            .await;
     assert_eq!(
         resp.status, 401,
         "missing token from a blocked source stays 401, not 429"

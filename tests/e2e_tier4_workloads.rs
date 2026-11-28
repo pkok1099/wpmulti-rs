@@ -409,8 +409,13 @@ async fn test_scenario_5_hot_reload_with_active_connections() {
     let manager = Arc::new(TunnelManager::new(cfg, tunnels).unwrap());
     assert_eq!(manager.tunnel_count(), 3);
 
-    let server = AdminServer::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap();
+    let server = AdminServer::new(
+        Some("127.0.0.1:0".parse().unwrap()),
+        None,
+        Arc::clone(&manager),
+        None,
+    );
+    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
     let client = AdminTestClient::new(bound, None);
 
     // Active connection on tun-1
