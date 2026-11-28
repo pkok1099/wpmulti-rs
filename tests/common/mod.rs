@@ -20,7 +20,7 @@ pub use echo_target::{EchoRedirectTarget, TEST_ECHO_IP, test_echo_target};
 pub use fixtures::{
     SharedListenerFixture, TestEnvironment, WgConfBuilder, WgPeerFixture, WgcfFixtureSet,
     WpMultiTomlBuilder, allocate_ephemeral_port, allocate_ephemeral_port_range,
-    generate_245_cloned_wgcf_configs,
+    generate_245_cloned_wgcf_configs, temp_admin_socket_path,
 };
 pub use http_client::{HttpProxyTestClient, HttpResponse, read_http_headers};
 pub use mock_peer::{MockIpEngine, MockPeerControls, MockPeerStats, MockWireGuardPeer};

@@ -27,6 +27,7 @@ use common::{
     AdminTestClient, HttpProxyTestClient, MockWireGuardPeer, SharedListenerFixture, Socks5Target,
     Socks5TestClient, TestEnvironment, WgConfBuilder, WgPeerFixture, WpMultiTomlBuilder,
     allocate_ephemeral_port, allocate_ephemeral_port_range, generate_245_cloned_wgcf_configs,
+    temp_admin_socket_path,
 };
 use etherparse::PacketBuilder;
 use gotatun::{
@@ -35,7 +36,7 @@ use gotatun::{
     x25519,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, UdpSocket, UnixListener};
 use zerocopy::IntoBytes;
 
 // -----------------------------------------------------------------------------
@@ -593,10 +594,8 @@ async fn test_http_proxy_forward_and_raw() {
 
 #[tokio::test]
 async fn test_admin_client_driver() {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("Failed to bind mock admin listener");
-    let admin_addr = listener.local_addr().unwrap();
+    let socket_path = temp_admin_socket_path();
+    let listener = UnixListener::bind(&socket_path).expect("Failed to bind mock admin listener");
 
     tokio::spawn(async move {
         loop {
@@ -661,7 +660,7 @@ async fn test_admin_client_driver() {
         }
     });
 
-    let client = AdminTestClient::new(admin_addr, Some("secret_token".to_string()));
+    let client = AdminTestClient::new(socket_path);
 
     let health = client.get_health().await.expect("Health check failed");
     assert_eq!(health["status"], "ok");
@@ -735,7 +734,7 @@ async fn test_fixtures_builders_and_245_cloned_wgcf() {
             allow_anonymous: true,
             pool: "all".to_string(),
         })
-        .admin(true, Some("127.0.0.1:9090".parse().unwrap()), None)
+        .admin(true, Some(temp_admin_socket_path()))
         .build_toml();
 
     assert!(toml_str.contains("config_dir ="));

@@ -108,22 +108,9 @@ pub const CONFIG_ROW_COUNT: usize = ConfigField::ALL.len();
 /// Data source powering the TUI dashboard: the Admin API of a running
 /// daemon. `top` is the only TUI now and always talks to the daemon over
 /// HTTP, never in-process — so this is a plain struct, not an enum.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TuiDataSource {
     pub admin_url: String,
-    pub auth_token: Option<String>,
-}
-
-impl std::fmt::Debug for TuiDataSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TuiDataSource")
-            .field("admin_url", &self.admin_url)
-            .field(
-                "auth_token",
-                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish()
-    }
 }
 
 /// Validate that a URL path segment contains no HTTP control characters, whitespace, or delimiters.
@@ -155,54 +142,20 @@ fn validate_http_request_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse an Admin API URL (`http://host[:port]`) into `host:port`.
+/// One Admin API endpoint: HTTP over the daemon's Unix socket
+/// (`unix://<absolute path>`). A socket endpoint needs no token: the
+/// socket file (mode 0600, daemon's UID) is the authentication.
 ///
-/// Only loopback hosts are accepted: the Admin Bearer <redacted> travels
-/// over plain HTTP with no TLS endpoint anywhere in the daemon, so
-/// sending it to a non-loopback host would expose the token to the
-/// network in cleartext on every request (audit run-1,
-/// `tui-cli/admin-bearer-plaintext-http`). Reach a remote daemon through
-/// a loopback SSH tunnel (`ssh -L 9090:127.0.0.1:9090`) instead.
-pub(crate) fn parse_admin_http_url(admin_url: &str) -> Result<String, String> {
-    let url = admin_url.trim().trim_end_matches('/');
-    if url.starts_with("https://") {
-        return Err("HTTPS is not supported for Admin API; use http://".to_string());
-    }
-    let authority = url.strip_prefix("http://").unwrap_or(url);
-    if authority.is_empty()
-        || authority.contains('/')
-        || authority.bytes().any(|b| b <= 0x20 || b == 0x7f)
-    {
-        return Err(format!("Invalid Admin API URL '{admin_url}'"));
-    }
-    if !is_loopback_admin_host(authority) {
-        return Err(format!(
-            "Admin API URL '{admin_url}' is not a loopback host: the admin token is sent over plain HTTP, so use http://127.0.0.1:<port> (or an SSH tunnel to 127.0.0.1)"
-        ));
-    }
-    let has_port = authority
-        .strip_prefix('[')
-        .map_or_else(|| authority.contains(':'), |rest| rest.contains("]:"));
-    if has_port {
-        Ok(authority.to_string())
-    } else {
-        Ok(format!("{authority}:80"))
-    }
-}
-
-/// One Admin API endpoint: plain HTTP over loopback TCP, or HTTP over
-/// the daemon's Unix socket (`unix://<absolute path>`). A socket
-/// endpoint needs no token: the socket file (mode 0600, daemon's UID)
-/// is the authentication.
+/// The Admin API has no TCP transport: an `http://` URL is rejected
+/// by [`parse_admin_endpoint`] with a clear error instead of
+/// silently falling back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AdminEndpoint {
-    Tcp(String),
     #[cfg(unix)]
     Unix(PathBuf),
 }
 
-/// Parse an Admin API endpoint: `http://host[:port]` (loopback only)
-/// or `unix://<absolute socket path>`.
+/// Parse an Admin API endpoint: `unix://<absolute socket path>` only.
 pub(crate) fn parse_admin_endpoint(admin_url: &str) -> Result<AdminEndpoint, String> {
     let url = admin_url.trim();
     if let Some(path) = url.strip_prefix("unix://") {
@@ -227,20 +180,9 @@ pub(crate) fn parse_admin_endpoint(admin_url: &str) -> Result<AdminEndpoint, Str
             );
         }
     }
-    parse_admin_http_url(url).map(AdminEndpoint::Tcp)
-}
-
-/// True when `authority` (`host[:port]`, `[v6]:port`) names a loopback
-/// host: `localhost`, `127.0.0.0/8`, or `::1`.
-fn is_loopback_admin_host(authority: &str) -> bool {
-    let host = authority.strip_prefix('[').map_or_else(
-        || authority.split_once(':').map_or(authority, |(h, _)| h),
-        |rest| rest.split_once(']').map_or(authority, |(h, _)| h),
-    );
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    Err(format!(
+        "TCP Admin API was removed; use a Unix socket URL like unix:///run/user/1000/wpmulti.sock (got '{admin_url}')"
+    ))
 }
 
 /// Execute an HTTP/1.1 request against the Admin API, validating HTTP status and returning body bytes.
@@ -248,47 +190,21 @@ pub(crate) async fn admin_http_request(
     admin_url: &str,
     method: &str,
     path: &str,
-    auth_token: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    admin_http_request_with_body(admin_url, method, path, auth_token, None).await
+    admin_http_request_with_body(admin_url, method, path, None).await
 }
 
 pub(crate) async fn admin_http_request_with_body(
     admin_url: &str,
     method: &str,
     path: &str,
-    auth_token: Option<&str>,
     body_bytes: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     let endpoint = parse_admin_endpoint(admin_url)?;
     validate_http_request_path(path)?;
-    if let Some(tok) = auth_token
-        && tok.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
-    {
-        return Err("Invalid auth_token (contains CR/LF/NUL)".to_string());
-    }
 
     let io_timeout = Duration::from_secs(10);
     match endpoint {
-        AdminEndpoint::Tcp(host_port) => {
-            let stream =
-                tokio::time::timeout(io_timeout, tokio::net::TcpStream::connect(&host_port))
-                    .await
-                    .map_err(|_| format!("Timed out connecting to Admin API at '{admin_url}'"))?
-                    .map_err(|e| format!("Failed to connect to Admin API at '{admin_url}': {e}"))?;
-            admin_http_exchange(
-                stream,
-                AdminExchange {
-                    host: &host_port,
-                    method,
-                    path,
-                    auth_token,
-                    body_bytes,
-                    io_timeout,
-                },
-            )
-            .await
-        }
         #[cfg(unix)]
         AdminEndpoint::Unix(sock_path) => {
             let stream =
@@ -304,7 +220,6 @@ pub(crate) async fn admin_http_request_with_body(
                     host: "localhost",
                     method,
                     path,
-                    auth_token: None,
                     body_bytes,
                     io_timeout,
                 },
@@ -320,15 +235,14 @@ struct AdminExchange<'a> {
     host: &'a str,
     method: &'a str,
     path: &'a str,
-    auth_token: Option<&'a str>,
     body_bytes: Option<&'a [u8]>,
     io_timeout: Duration,
 }
 
 /// Send one HTTP/1.1 request over an already-connected Admin API
 /// stream and return the response body, validating the status code.
-/// `host` is the `Host` header value; `auth_token` is sent as a
-/// `Bearer` token when present (never for Unix socket endpoints).
+/// `host` is the `Host` header value. No token is ever sent: the
+/// Unix socket file (mode 0600, daemon's UID) is the authentication.
 async fn admin_http_exchange<S>(mut stream: S, params: AdminExchange<'_>) -> Result<Vec<u8>, String>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -354,10 +268,6 @@ where
         req.push_str("Content-Type: application/json\r\nContent-Length: 0\r\n");
     } else {
         // No body and not POST: no Content-Length header.
-    }
-    if let Some(token) = params.auth_token {
-        let _ =
-            std::fmt::Write::write_fmt(&mut req, format_args!("Authorization: Bearer {token}\r\n"));
     }
     req.push_str("Connection: close\r\n\r\n");
 
@@ -416,13 +326,7 @@ where
 impl TuiDataSource {
     /// Retrieve list of all tunnels from the data source.
     pub async fn fetch_tunnels(&self) -> Result<Vec<TunnelSummary>, String> {
-        let body = admin_http_request(
-            &self.admin_url,
-            "GET",
-            "/tunnels",
-            self.auth_token.as_deref(),
-        )
-        .await?;
+        let body = admin_http_request(&self.admin_url, "GET", "/tunnels").await?;
         let tunnels: Vec<TunnelSummary> = serde_json::from_slice(&body)
             .map_err(|e| format!("Failed to deserialize tunnels response: {e}"))?;
         Ok(tunnels)
@@ -432,8 +336,7 @@ impl TuiDataSource {
     pub async fn activate_tunnel(&self, id: &str) -> Result<(), String> {
         validate_http_token_or_segment(id, "tunnel id")?;
         let path = format!("/tunnels/{id}/activate");
-        let _ =
-            admin_http_request(&self.admin_url, "POST", &path, self.auth_token.as_deref()).await?;
+        let _ = admin_http_request(&self.admin_url, "POST", &path).await?;
         Ok(())
     }
 
@@ -441,8 +344,7 @@ impl TuiDataSource {
     pub async fn suspend_tunnel(&self, id: &str) -> Result<(), String> {
         validate_http_token_or_segment(id, "tunnel id")?;
         let path = format!("/tunnels/{id}/suspend");
-        let _ =
-            admin_http_request(&self.admin_url, "POST", &path, self.auth_token.as_deref()).await?;
+        let _ = admin_http_request(&self.admin_url, "POST", &path).await?;
         Ok(())
     }
 
@@ -460,14 +362,7 @@ impl TuiDataSource {
         };
         let body = serde_json::to_vec(&serde_json::json!({ "target": target }))
             .map_err(|e| e.to_string())?;
-        let resp = admin_http_request_with_body(
-            &self.admin_url,
-            "POST",
-            path,
-            self.auth_token.as_deref(),
-            Some(&body),
-        )
-        .await?;
+        let resp = admin_http_request_with_body(&self.admin_url, "POST", path, Some(&body)).await?;
         let val: serde_json::Value = serde_json::from_slice(&resp).map_err(|e| e.to_string())?;
         Ok(val
             .get("count")
@@ -480,13 +375,7 @@ impl TuiDataSource {
         struct ReloadResp {
             report: Option<ReloadReport>,
         }
-        let body = admin_http_request(
-            &self.admin_url,
-            "POST",
-            "/reload",
-            self.auth_token.as_deref(),
-        )
-        .await?;
+        let body = admin_http_request(&self.admin_url, "POST", "/reload").await?;
         let parsed: ReloadResp = serde_json::from_slice(&body)
             .map_err(|e| format!("Failed to parse reload response: {e}"))?;
         Ok(parsed.report.unwrap_or_default())
@@ -494,33 +383,20 @@ impl TuiDataSource {
 
     /// Fetch daemon log lines (`GET /logs`).
     pub async fn fetch_logs(&self) -> Result<Vec<String>, String> {
-        let body =
-            admin_http_request(&self.admin_url, "GET", "/logs", self.auth_token.as_deref()).await?;
+        let body = admin_http_request(&self.admin_url, "GET", "/logs").await?;
         serde_json::from_slice::<Vec<String>>(&body).map_err(|e| format!("Invalid /logs JSON: {e}"))
     }
 
     /// Retrieve active listeners from the data source.
     pub async fn fetch_listeners(&self) -> Result<Vec<ActiveListenerInfo>, String> {
-        let body = admin_http_request(
-            &self.admin_url,
-            "GET",
-            "/listeners",
-            self.auth_token.as_deref(),
-        )
-        .await?;
+        let body = admin_http_request(&self.admin_url, "GET", "/listeners").await?;
         serde_json::from_slice(&body)
             .map_err(|e| format!("Failed to deserialize listeners response: {e}"))
     }
 
     /// Retrieve current configuration snapshot from the data source.
     pub async fn fetch_config(&self) -> Result<MainConfig, String> {
-        let body = admin_http_request(
-            &self.admin_url,
-            "GET",
-            "/config",
-            self.auth_token.as_deref(),
-        )
-        .await?;
+        let body = admin_http_request(&self.admin_url, "GET", "/config").await?;
         serde_json::from_slice(&body)
             .map_err(|e| format!("Failed to deserialize config response: {e}"))
     }
@@ -528,20 +404,9 @@ impl TuiDataSource {
     /// Apply updated runtime configuration to the data source.
     pub async fn apply_config(&self, cfg: &MainConfig) -> Result<(), String> {
         let json_bytes = serde_json::to_vec(cfg).map_err(|e| format!("Serialize error: {e}"))?;
-        let _ = admin_http_request_with_body(
-            &self.admin_url,
-            "POST",
-            "/config",
-            self.auth_token.as_deref(),
-            Some(&json_bytes),
-        )
-        .await?;
+        let _ = admin_http_request_with_body(&self.admin_url, "POST", "/config", Some(&json_bytes))
+            .await?;
         Ok(())
-    }
-
-    /// Update the Admin API bearer token after an explicit token rotation.
-    pub fn set_remote_auth_token(&mut self, next: Option<String>) {
-        self.auth_token = next;
     }
 
     /// Probe a single tunnel with a real WireGuard handshake check
@@ -552,9 +417,7 @@ impl TuiDataSource {
         let outcome = async {
             validate_http_token_or_segment(id, "tunnel id")?;
             let path = format!("/tunnels/{id}/probe");
-            let body =
-                admin_http_request(&self.admin_url, "POST", &path, self.auth_token.as_deref())
-                    .await?;
+            let body = admin_http_request(&self.admin_url, "POST", &path).await?;
             let parsed: AdminProbeResponse = serde_json::from_slice(&body)
                 .map_err(|e| format!("Failed to deserialize probe response: {e}"))?;
             Ok::<AdminProbeResponse, String>(parsed)
@@ -662,7 +525,6 @@ fn restore_secret(slot: &mut Option<String>, disk: Option<&String>) {
 /// or the previous local copy. Mirrors the secret fields
 /// `redact_config_secrets` (Admin API) replaces with placeholders.
 fn restore_redacted_secrets(cfg: &mut MainConfig, on_disk: &MainConfig) {
-    restore_secret(&mut cfg.admin.auth_token, on_disk.admin.auth_token.as_ref());
     for (listener, disk_listener) in cfg
         .shared_listeners
         .iter_mut()
@@ -687,14 +549,6 @@ fn restore_redacted_secrets(cfg: &mut MainConfig, on_disk: &MainConfig) {
 /// after [`restore_redacted_secrets`], if any — such a value must never
 /// be written to disk as a credential.
 fn first_unrecovered_placeholder(cfg: &MainConfig) -> Option<&'static str> {
-    if cfg
-        .admin
-        .auth_token
-        .as_deref()
-        .is_some_and(crate::config::is_redacted_secret_placeholder)
-    {
-        return Some("admin.auth_token");
-    }
     if cfg.shared_listeners.iter().any(|l| {
         l.global_password
             .as_deref()
@@ -1021,17 +875,6 @@ impl TuiApp {
         }
 
         self.data_source.apply_config(&cfg).await?;
-        // A rotated `admin.auth_token` is a `[RESTART]` edit, so it is
-        // only staged at commit time and the TUI must not start using it
-        // before this save applies it — the daemon doesn't know the new
-        // token yet. Switch the remote bearer here, once the save has
-        // landed, so the refresh right after a rotation stays
-        // authenticated.
-        if let Some(tok) = &cfg.admin.auth_token
-            && !crate::config::is_redacted_secret_placeholder(tok)
-        {
-            self.data_source.set_remote_auth_token(Some(tok.clone()));
-        }
 
         let saved_to_disk = if let Some(path) = &self.config_path {
             let existing_text = tokio::fs::read_to_string(path).await.ok();

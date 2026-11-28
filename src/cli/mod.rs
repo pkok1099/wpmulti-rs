@@ -5,7 +5,7 @@ pub mod commands;
 pub mod tests;
 
 use clap::{Parser, Subcommand};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub use commands::{
     ProbeResult, cmd_probe, cmd_run, cmd_status, cmd_toggle_tunnels, cmd_top, cmd_validate,
@@ -54,26 +54,15 @@ pub enum Commands {
         dir: Option<PathBuf>,
     },
     /// Monitor a running daemon's tunnels, connections and logs (reads the
-    /// daemon through its Admin API over its Unix socket by default; a
-    /// TCP Admin API needs a token)
+    /// daemon through its Admin API over its Unix socket)
     #[clap(
-        after_help = "EXAMPLES:\n  wpmulti top\n  wpmulti top --admin-url unix:///run/user/1000/wpmulti.sock\n  wpmulti top --admin-url http://127.0.0.1:9090"
+        after_help = "EXAMPLES:\n  wpmulti top\n  wpmulti top --admin-url unix:///run/user/1000/wpmulti.sock"
     )]
     Top {
-        /// Admin API endpoint to connect to: `unix://<socket path>` or
-        /// `http://127.0.0.1:9090` for a TCP Admin API (needs a token).
+        /// Admin API endpoint to connect to: `unix://<socket path>`.
         /// With none, the default Unix socket is used.
         #[clap(long)]
         admin_url: Option<String>,
-
-        /// Path to a file holding the bearer authentication token for
-        /// a protected Admin API (first line, trimmed). The token is
-        /// never passed on the command line: `--auth-token` was removed
-        /// (audit run-3 #13) because argv stays visible in
-        /// `/proc/<pid>/cmdline` to other local users. When omitted,
-        /// the `WPMULTI_ADMIN_TOKEN` environment variable is used.
-        #[clap(long)]
-        auth_token_file: Option<PathBuf>,
     },
     /// Validate configuration and tunnel files without starting listeners
     #[clap(after_help = "EXAMPLES:\n  \
@@ -90,23 +79,13 @@ pub enum Commands {
     },
     /// Query daemon status from Admin API and print to stdout
     #[clap(
-        after_help = "EXAMPLES:\n  wpmulti status\n  wpmulti status --admin-url http://127.0.0.1:9090"
+        after_help = "EXAMPLES:\n  wpmulti status\n  wpmulti status --admin-url unix:///run/user/1000/wpmulti.sock"
     )]
     Status {
-        /// Admin API endpoint to connect to: `unix://<socket path>` or
-        /// `http://127.0.0.1:9090` for a TCP Admin API (needs a token).
+        /// Admin API endpoint to connect to: `unix://<socket path>`.
         /// With none, the default Unix socket is used.
         #[clap(long)]
         admin_url: Option<String>,
-
-        /// Path to a file holding the bearer authentication token for
-        /// a protected Admin API (first line, trimmed). The token is
-        /// never passed on the command line: `--auth-token` was removed
-        /// (audit run-3 #13) because argv stays visible in
-        /// `/proc/<pid>/cmdline` to other local users. When omitted,
-        /// the `WPMULTI_ADMIN_TOKEN` environment variable is used.
-        #[clap(long)]
-        auth_token_file: Option<PathBuf>,
     },
     /// Probe WireGuard tunnel configs for connectivity, RTT latency, and exit IP
     #[clap(after_help = "EXAMPLES:\n  \
@@ -140,20 +119,10 @@ pub enum Commands {
         /// Target tunnel(s): name, 1-based index, range (1-200), comma list, or 'all'
         target: String,
 
-        /// Admin API endpoint to connect to: `unix://<socket path>` or
-        /// `http://127.0.0.1:9090` for a TCP Admin API (needs a token).
+        /// Admin API endpoint to connect to: `unix://<socket path>`.
         /// With none, the default Unix socket is used.
         #[clap(long)]
         admin_url: Option<String>,
-
-        /// Path to a file holding the bearer authentication token for
-        /// a protected Admin API (first line, trimmed). The token is
-        /// never passed on the command line: `--auth-token` was removed
-        /// (audit run-3 #13) because argv stays visible in
-        /// `/proc/<pid>/cmdline` to other local users. When omitted,
-        /// the `WPMULTI_ADMIN_TOKEN` environment variable is used.
-        #[clap(long)]
-        auth_token_file: Option<PathBuf>,
     },
     /// Enable one or more disabled tunnels (`A`, `1`, `1-200`, `all`) via Admin API
     #[clap(after_help = "EXAMPLES:\n  \
@@ -165,20 +134,10 @@ pub enum Commands {
         /// Target tunnel(s): name, 1-based index, range (1-200), comma list, or 'all'
         target: String,
 
-        /// Admin API endpoint to connect to: `unix://<socket path>` or
-        /// `http://127.0.0.1:9090` for a TCP Admin API (needs a token).
+        /// Admin API endpoint to connect to: `unix://<socket path>`.
         /// With none, the default Unix socket is used.
         #[clap(long)]
         admin_url: Option<String>,
-
-        /// Path to a file holding the bearer authentication token for
-        /// a protected Admin API (first line, trimmed). The token is
-        /// never passed on the command line: `--auth-token` was removed
-        /// (audit run-3 #13) because argv stays visible in
-        /// `/proc/<pid>/cmdline` to other local users. When omitted,
-        /// the `WPMULTI_ADMIN_TOKEN` environment variable is used.
-        #[clap(long)]
-        auth_token_file: Option<PathBuf>,
     },
 }
 
@@ -207,37 +166,11 @@ where
         .finish()
 }
 
-/// Read an Admin token from a file: the first line, trimmed. An empty
-/// or whitespace-only file means "no token", like an unset
-/// `WPMULTI_ADMIN_TOKEN`. The token value is never logged.
-pub(crate) fn read_auth_token_file(path: &Path) -> Result<Option<String>, String> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read admin token file '{}': {e}", path.display()))?;
-    Ok(content
-        .lines()
-        .next()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string))
-}
-
-/// Resolve the Admin token for `top`/`status`/`disable`/`enable`:
-/// `--auth-token-file` wins over the `WPMULTI_ADMIN_TOKEN`
-/// environment variable; with neither, there is no token.
-pub(crate) fn resolve_admin_token(
-    auth_token_file: Option<PathBuf>,
-    env_token: Option<String>,
-) -> Result<Option<String>, String> {
-    auth_token_file.map_or_else(
-        || Ok(env_token.filter(|token| !token.is_empty())),
-        |path| read_auth_token_file(&path),
-    )
-}
-
 /// Resolve the Admin API endpoint for `top`/`status`/`disable`/
-/// `enable`: an explicit `--admin-url` is used as given (`http://` or
-/// `unix://`); with none, the default Unix socket is used, so the
-/// commands just work against a daemon started with defaults.
+/// `enable`: an explicit `--admin-url` must be a `unix://` socket URL
+/// (`parse_admin_endpoint` rejects TCP URLs); with none, the default
+/// Unix socket is used, so the commands just work against a daemon
+/// started with defaults.
 pub(crate) fn resolve_admin_endpoint_url(admin_url: Option<String>) -> Result<String, String> {
     match admin_url {
         Some(url) => {
@@ -272,34 +205,15 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         let ansi = cli_log_ansi_enabled(json_mode, std::io::stderr().is_terminal());
         let _ = build_cli_tracing_subscriber(level, ansi, std::io::stderr).try_init();
     }
-    let env_token = std::env::var("WPMULTI_ADMIN_TOKEN")
-        .ok()
-        .filter(|s| !s.is_empty());
     match cli.command {
         Commands::Run { .. } => unreachable!(),
-        Commands::Top {
-            admin_url,
-            auth_token_file,
-        } => {
-            cmd_top(
-                resolve_admin_endpoint_url(admin_url)?,
-                resolve_admin_token(auth_token_file, env_token)?,
-            )
-            .await
-        }
+        Commands::Top { admin_url } => cmd_top(resolve_admin_endpoint_url(admin_url)?).await,
         Commands::Validate { config, dir } => {
             cmd_validate(config, dir)?;
             Ok(())
         }
-        Commands::Status {
-            admin_url,
-            auth_token_file,
-        } => {
-            cmd_status(
-                resolve_admin_endpoint_url(admin_url)?,
-                resolve_admin_token(auth_token_file, env_token)?,
-            )
-            .await?;
+        Commands::Status { admin_url } => {
+            cmd_status(resolve_admin_endpoint_url(admin_url)?).await?;
             Ok(())
         }
         Commands::Probe {
@@ -316,31 +230,11 @@ pub async fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        Commands::Disable {
-            target,
-            admin_url,
-            auth_token_file,
-        } => {
-            cmd_toggle_tunnels(
-                target,
-                true,
-                resolve_admin_endpoint_url(admin_url)?,
-                resolve_admin_token(auth_token_file, env_token)?,
-            )
-            .await
+        Commands::Disable { target, admin_url } => {
+            cmd_toggle_tunnels(target, true, resolve_admin_endpoint_url(admin_url)?).await
         }
-        Commands::Enable {
-            target,
-            admin_url,
-            auth_token_file,
-        } => {
-            cmd_toggle_tunnels(
-                target,
-                false,
-                resolve_admin_endpoint_url(admin_url)?,
-                resolve_admin_token(auth_token_file, env_token)?,
-            )
-            .await
+        Commands::Enable { target, admin_url } => {
+            cmd_toggle_tunnels(target, false, resolve_admin_endpoint_url(admin_url)?).await
         }
     }
 }

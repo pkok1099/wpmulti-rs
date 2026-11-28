@@ -265,8 +265,7 @@ fn test_toml_config_full_schema() {
 
         [admin]
         enabled = true
-        bind = "127.0.0.1:9090"
-        auth_token = "admin-secret-token"
+        socket = "/run/wpmulti/wpmulti.sock"
 
         [tui]
         refresh_rate_ms = 250
@@ -322,9 +321,10 @@ fn assert_full_schema_listeners_and_admin(cfg: &MainConfig) {
     );
 
     assert!(cfg.admin.enabled);
-    assert_eq!(cfg.admin.bind, Some("127.0.0.1:9090".parse().unwrap()));
-    assert_eq!(cfg.admin.socket, None);
-    assert_eq!(cfg.admin.auth_token, Some("admin-secret-token".into()));
+    assert_eq!(
+        cfg.admin.socket,
+        Some(PathBuf::from("/run/wpmulti/wpmulti.sock"))
+    );
 
     assert_eq!(cfg.tui.refresh_rate_ms, 250);
     assert_eq!(cfg.tui.default_sort, TuiSortField::Conns);
@@ -1068,38 +1068,18 @@ fn test_health_check_settings_and_validation() {
 }
 
 #[test]
-fn test_admin_non_loopback_requires_auth_token() {
-    let mut cfg = MainConfig::default();
-    cfg.admin.enabled = true;
-    cfg.admin.bind = Some("0.0.0.0:9090".parse().unwrap());
-    cfg.admin.auth_token = None;
-    assert!(
-        cfg.validate().is_err(),
-        "non-loopback admin.bind without auth_token must fail validation"
-    );
-
-    cfg.admin.auth_token = Some("strong-secret-token".to_string());
-    assert!(
-        cfg.validate().is_ok(),
-        "non-loopback admin.bind with auth_token must pass validation"
-    );
-}
-
-#[test]
 fn test_admin_socket_option_defaults_and_parsing() {
-    // No [admin] section at all: TCP off, socket path unresolved (None).
+    // No [admin] section at all: admin disabled, socket path unresolved (None).
     let cfg = MainConfig::from_toml_str("").expect("empty config parses");
     assert!(!cfg.admin.enabled);
-    assert_eq!(cfg.admin.bind, None);
     assert_eq!(cfg.admin.socket, None);
 
-    // An explicit socket path parses; bind stays unset (socket only).
+    // An explicit socket path parses.
     let cfg = MainConfig::from_toml_str(
         "[admin]\nenabled = true\nsocket = \"/run/wpmulti/wpmulti.sock\"\n",
     )
     .expect("socket config parses");
     assert!(cfg.admin.enabled);
-    assert_eq!(cfg.admin.bind, None);
     assert_eq!(
         cfg.admin.socket,
         Some(PathBuf::from("/run/wpmulti/wpmulti.sock"))
@@ -1126,17 +1106,6 @@ fn test_admin_socket_only_needs_no_token() {
     cfg.admin.enabled = true;
     cfg.admin.socket = Some(PathBuf::from("/run/user/1000/wpmulti.sock"));
     assert!(cfg.validate().is_ok());
-}
-
-#[test]
-fn test_admin_tcp_bind_port_zero_rejected() {
-    let mut cfg = MainConfig::default();
-    cfg.admin.enabled = true;
-    cfg.admin.bind = Some("127.0.0.1:0".parse().unwrap());
-    assert!(
-        cfg.validate().is_err(),
-        "admin.bind port 0 must fail validation"
-    );
 }
 
 #[test]

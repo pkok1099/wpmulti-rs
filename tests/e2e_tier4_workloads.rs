@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use common::{
     AdminTestClient, TestEnvironment, WgConfBuilder, WgPeerFixture,
-    generate_245_cloned_wgcf_configs,
+    generate_245_cloned_wgcf_configs, temp_admin_socket_path,
 };
 use etherparse::PacketBuilder;
 use gotatun::tun::IpRecv;
@@ -409,14 +409,10 @@ async fn test_scenario_5_hot_reload_with_active_connections() {
     let manager = Arc::new(TunnelManager::new(cfg, tunnels).unwrap());
     assert_eq!(manager.tunnel_count(), 3);
 
-    let server = AdminServer::new(
-        Some("127.0.0.1:0".parse().unwrap()),
-        None,
-        Arc::clone(&manager),
-        None,
-    );
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
-    let client = AdminTestClient::new(bound, None);
+    let socket_path = temp_admin_socket_path();
+    let server = AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let bound = server.start().await.unwrap().socket.expect("socket bound");
+    let client = AdminTestClient::new(bound);
 
     // Active connection on tun-1
     let (active_tun, guard) = manager.lifecycle().get_or_activate("tun-1").await.unwrap();

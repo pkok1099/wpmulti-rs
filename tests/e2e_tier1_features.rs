@@ -26,7 +26,7 @@ use std::time::Duration;
 use common::{
     AdminTestClient, EchoRedirectTarget, HttpProxyTestClient, SharedListenerFixture, Socks5Target,
     Socks5TestClient, TestEnvironment, WgConfBuilder, WgPeerFixture, WpMultiTomlBuilder,
-    allocate_ephemeral_port, test_echo_target,
+    allocate_ephemeral_port, temp_admin_socket_path, test_echo_target,
 };
 use etherparse::PacketBuilder;
 use gotatun::tun::{IpRecv, IpSend};
@@ -208,6 +208,7 @@ config_dir = "/etc/wpmulti/conf.d"
 #[test]
 fn test_f2_toml_config_full_schema() {
     let env = TestEnvironment::new("f2_full").unwrap();
+    let socket_path = temp_admin_socket_path();
     let toml_str = WpMultiTomlBuilder::new(env.conf_dir().to_path_buf())
         .bind_address("0.0.0.0")
         .log_level("debug")
@@ -224,11 +225,7 @@ fn test_f2_toml_config_full_schema() {
             allow_anonymous: true,
             pool: "all".to_string(),
         })
-        .admin(
-            true,
-            Some("127.0.0.1:9090".parse().unwrap()),
-            Some("adm_token"),
-        )
+        .admin(true, Some(socket_path.clone()))
         .build_toml();
 
     let cfg: MainConfig = toml::from_str(&toml_str).expect("Failed to parse full TOML");
@@ -241,7 +238,7 @@ fn test_f2_toml_config_full_schema() {
     assert_eq!(cfg.per_tunnel.base_http_port, Some(18080));
     assert_eq!(cfg.shared_listeners.len(), 1);
     assert!(cfg.admin.enabled);
-    assert_eq!(cfg.admin.auth_token, Some("adm_token".to_string()));
+    assert_eq!(cfg.admin.socket, Some(socket_path));
 }
 
 #[test]
@@ -1438,19 +1435,18 @@ async fn test_f11_eager_warmup_probe_runs_before_start_returns() {
 
 #[tokio::test]
 async fn test_f12_admin_get_health_status() {
-    let port = allocate_ephemeral_port();
+    let socket_path = temp_admin_socket_path();
     let mut config = MainConfig::default();
     config.per_tunnel.enabled = false;
     config.shared_listeners.clear();
     config.admin.enabled = true;
-    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
+    config.admin.socket = Some(socket_path.clone());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server =
-        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let bound = server.start().await.unwrap().socket.expect("socket bound");
 
-    let client = AdminTestClient::new(bound, None);
+    let client = AdminTestClient::new(bound);
     let health = client.get_health().await.unwrap();
     assert_eq!(health["status"], "ok");
 
@@ -1459,23 +1455,22 @@ async fn test_f12_admin_get_health_status() {
 
 #[tokio::test]
 async fn test_f12_admin_get_status_overview() {
-    let port = allocate_ephemeral_port();
+    let socket_path = temp_admin_socket_path();
     let mut config = MainConfig::default();
     config.per_tunnel.enabled = false;
     config.shared_listeners.clear();
     config.admin.enabled = true;
-    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
+    config.admin.socket = Some(socket_path.clone());
 
     let tunnels = vec![
         load_tunnel_config_from_str("t-1", &make_valid_wg_conf()).unwrap(),
         load_tunnel_config_from_str("t-2", &make_valid_wg_conf()).unwrap(),
     ];
     let manager = Arc::new(TunnelManager::new(config.clone(), tunnels).unwrap());
-    let server =
-        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let bound = server.start().await.unwrap().socket.expect("socket bound");
 
-    let client = AdminTestClient::new(bound, None);
+    let client = AdminTestClient::new(bound);
     let status = client.get_status().await.unwrap();
     assert_eq!(status["total_tunnels"], 2);
     assert_eq!(status["active_tunnels"], 0);
@@ -1485,20 +1480,19 @@ async fn test_f12_admin_get_status_overview() {
 
 #[tokio::test]
 async fn test_f12_admin_get_tunnels_list() {
-    let port = allocate_ephemeral_port();
+    let socket_path = temp_admin_socket_path();
     let mut config = MainConfig::default();
     config.per_tunnel.enabled = false;
     config.shared_listeners.clear();
     config.admin.enabled = true;
-    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
+    config.admin.socket = Some(socket_path.clone());
 
     let tunnels = vec![load_tunnel_config_from_str("listed-tun", &make_valid_wg_conf()).unwrap()];
     let manager = Arc::new(TunnelManager::new(config.clone(), tunnels).unwrap());
-    let server =
-        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let bound = server.start().await.unwrap().socket.expect("socket bound");
 
-    let client = AdminTestClient::new(bound, None);
+    let client = AdminTestClient::new(bound);
     let list = client.list_tunnels(None).await.unwrap();
     let arr = list.as_array().unwrap();
     assert_eq!(arr.len(), 1);
@@ -1510,20 +1504,19 @@ async fn test_f12_admin_get_tunnels_list() {
 
 #[tokio::test]
 async fn test_f12_admin_activate_and_suspend_endpoints() {
-    let port = allocate_ephemeral_port();
+    let socket_path = temp_admin_socket_path();
     let mut config = MainConfig::default();
     config.per_tunnel.enabled = false;
     config.shared_listeners.clear();
     config.admin.enabled = true;
-    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
+    config.admin.socket = Some(socket_path.clone());
 
     let tunnels = vec![load_tunnel_config_from_str("ctrl-tun", &make_valid_wg_conf()).unwrap()];
     let manager = Arc::new(TunnelManager::new(config.clone(), tunnels).unwrap());
-    let server =
-        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let bound = server.start().await.unwrap().socket.expect("socket bound");
 
-    let client = AdminTestClient::new(bound, None);
+    let client = AdminTestClient::new(bound);
 
     // Activate
     let act = client.activate_tunnel("ctrl-tun").await.unwrap();
@@ -1540,12 +1533,12 @@ async fn test_f12_admin_activate_and_suspend_endpoints() {
 
 #[tokio::test]
 async fn test_f12_admin_prometheus_metrics_exposition() {
-    let port = allocate_ephemeral_port();
+    let socket_path = temp_admin_socket_path();
     let mut config = MainConfig::default();
     config.per_tunnel.enabled = false;
     config.shared_listeners.clear();
     config.admin.enabled = true;
-    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
+    config.admin.socket = Some(socket_path.clone());
 
     let t = load_tunnel_config_from_str("metric-tun", &make_valid_wg_conf()).unwrap();
     let manager = Arc::new(TunnelManager::new(config.clone(), vec![t]).unwrap());
@@ -1553,11 +1546,10 @@ async fn test_f12_admin_prometheus_metrics_exposition() {
     entry.stats.rx_bytes.store(2048, Ordering::SeqCst);
     entry.stats.tx_bytes.store(1024, Ordering::SeqCst);
 
-    let server =
-        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let bound = server.start().await.unwrap().socket.expect("socket bound");
 
-    let client = AdminTestClient::new(bound, None);
+    let client = AdminTestClient::new(bound);
     let rx_val = client
         .get_metric_value("wpmulti_tunnel_rx_bytes", &[("tunnel_id", "metric-tun")])
         .await
@@ -1580,8 +1572,7 @@ async fn test_f12_admin_prometheus_metrics_exposition() {
 #[test]
 fn test_f13_tui_app_state_initialization() {
     let dummy_source = TuiDataSource {
-        admin_url: "http://127.0.0.1:9090".to_string(),
-        auth_token: None,
+        admin_url: "unix:///nonexistent/wpmulti.sock".to_string(),
     };
     let app = TuiApp::new(dummy_source, TuiSortField::Id);
     assert_eq!(app.selected_index, 0);
@@ -1593,8 +1584,7 @@ fn test_f13_tui_app_state_initialization() {
 #[test]
 fn test_f13_tui_app_navigation_key_events() {
     let dummy_source = TuiDataSource {
-        admin_url: "http://127.0.0.1:9090".to_string(),
-        auth_token: None,
+        admin_url: "unix:///nonexistent/wpmulti.sock".to_string(),
     };
     let mut app = TuiApp::new(dummy_source, TuiSortField::Id);
 
@@ -1648,8 +1638,7 @@ fn test_f13_tui_app_navigation_key_events() {
 #[test]
 fn test_f13_tui_app_search_filtering() {
     let dummy_source = TuiDataSource {
-        admin_url: "http://127.0.0.1:9090".to_string(),
-        auth_token: None,
+        admin_url: "unix:///nonexistent/wpmulti.sock".to_string(),
     };
     let mut app = TuiApp::new(dummy_source, TuiSortField::Id);
 
@@ -1703,8 +1692,7 @@ fn test_f13_tui_app_search_filtering() {
 #[test]
 fn test_f13_tui_app_column_sorting() {
     let dummy_source = TuiDataSource {
-        admin_url: "http://127.0.0.1:9090".to_string(),
-        auth_token: None,
+        admin_url: "unix:///nonexistent/wpmulti.sock".to_string(),
     };
     let mut app = TuiApp::new(dummy_source, TuiSortField::Id);
 
@@ -1763,8 +1751,7 @@ fn test_f13_tui_app_column_sorting() {
 #[test]
 fn test_f13_tui_render_dashboard_output() {
     let dummy_source = TuiDataSource {
-        admin_url: "http://127.0.0.1:9090".to_string(),
-        auth_token: None,
+        admin_url: "unix:///nonexistent/wpmulti.sock".to_string(),
     };
     let mut app = TuiApp::new(dummy_source, TuiSortField::Id);
     let list = vec![wpmulti::core::TunnelSummary {

@@ -171,8 +171,7 @@ pub struct WpMultiTomlBuilder {
     pub overrides: HashMap<String, (Option<u16>, Option<u16>)>,
     pub shared_listeners: Vec<SharedListenerFixture>,
     pub admin_enabled: bool,
-    pub admin_bind: Option<SocketAddr>,
-    pub admin_token: Option<String>,
+    pub admin_socket: Option<PathBuf>,
 }
 
 impl WpMultiTomlBuilder {
@@ -194,8 +193,7 @@ impl WpMultiTomlBuilder {
             overrides: HashMap::new(),
             shared_listeners: Vec::new(),
             admin_enabled: true,
-            admin_bind: Some("127.0.0.1:9090".parse().unwrap()),
-            admin_token: None,
+            admin_socket: None,
         }
     }
 
@@ -235,10 +233,9 @@ impl WpMultiTomlBuilder {
         self
     }
 
-    pub fn admin(mut self, enabled: bool, bind: Option<SocketAddr>, token: Option<&str>) -> Self {
+    pub fn admin(mut self, enabled: bool, socket: Option<PathBuf>) -> Self {
         self.admin_enabled = enabled;
-        self.admin_bind = bind;
-        self.admin_token = token.map(ToString::to_string);
+        self.admin_socket = socket;
         self
     }
 
@@ -313,11 +310,8 @@ impl WpMultiTomlBuilder {
         if self.admin_enabled {
             out.push_str("[admin]\n");
             out.push_str("enabled = true\n");
-            if let Some(bind) = self.admin_bind {
-                out.push_str(&format!("bind = \"{}\"\n", bind));
-            }
-            if let Some(tok) = &self.admin_token {
-                out.push_str(&format!("auth_token = \"{}\"\n", tok));
+            if let Some(socket) = &self.admin_socket {
+                out.push_str(&format!("socket = \"{}\"\n", socket.display()));
             }
         }
 
@@ -396,6 +390,25 @@ pub fn generate_245_cloned_wgcf_configs(
         peer_public_key: mock_peer_pubkey.to_string(),
         addresses,
     })
+}
+
+/// Returns a unique Unix socket path for the Admin API in the system
+/// temp dir. The path is unique per call (pid + timestamp nanos +
+/// per-process counter), so parallel tests never share a socket.
+pub fn temp_admin_socket_path() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "wpmulti_admin_{}_{}_{}.sock",
+        std::process::id(),
+        nanos,
+        n
+    ))
 }
 
 /// Allocates a single guaranteed available ephemeral TCP/UDP port

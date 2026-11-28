@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use common::{
     AdminTestClient, HttpProxyTestClient, SharedListenerFixture, Socks5TestClient, TestEnvironment,
-    WgConfBuilder, WgPeerFixture, WpMultiTomlBuilder, allocate_ephemeral_port,
+    WgConfBuilder, WgPeerFixture, WpMultiTomlBuilder, temp_admin_socket_path,
 };
 use etherparse::PacketBuilder;
 use gotatun::tun::{IpRecv, IpSend};
@@ -1098,77 +1098,20 @@ async fn test_f11_bnd_rapid_activate_suspend_cycles() {
 // =============================================================================
 
 #[tokio::test]
-async fn test_f12_bnd_admin_loopback_requires_bearer_token() {
-    // Run-3 finding #12: with an admin token configured, a loopback
-    // client must send it too — loopback is not an identity, any
-    // local UID can connect to it. First-party clients send the
-    // token from `WPMULTI_ADMIN_TOKEN` / `--auth-token`.
-    let port = allocate_ephemeral_port();
-    let mut config = MainConfig::default();
-    config.admin.enabled = true;
-    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
-    config.admin.auth_token = Some("secure_secret_token".to_string());
-
-    let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server = wpmulti::api::AdminServer::new(
-        config.admin.bind,
-        None,
-        Arc::clone(&manager),
-        config.admin.auth_token,
-    );
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
-
-    let client = AdminTestClient::new(bound, None);
-    let res = client.get_health().await;
-    assert!(res.is_err(), "loopback without a token must be rejected");
-
-    let client = AdminTestClient::new(bound, Some("secure_secret_token".to_string()));
-    let res = client.get_health().await;
-    assert!(res.is_ok(), "loopback with the right token must be allowed");
-
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn test_f12_bnd_admin_invalid_bearer_token_returns_401() {
-    let port = allocate_ephemeral_port();
-    let mut config = MainConfig::default();
-    config.admin.enabled = true;
-    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
-    config.admin.auth_token = Some("secure_secret_token".to_string());
-
-    let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server = wpmulti::api::AdminServer::new(
-        config.admin.bind,
-        None,
-        Arc::clone(&manager),
-        config.admin.auth_token,
-    );
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
-
-    let client = AdminTestClient::new(bound, Some("wrong_token".to_string()));
-    let res = client.get_health().await;
-    assert!(res.is_err());
-
-    server.stop().await;
-}
-
-#[tokio::test]
 async fn test_f12_bnd_admin_non_existent_route_returns_404() {
-    let port = allocate_ephemeral_port();
+    let socket_path = temp_admin_socket_path();
     let mut config = MainConfig::default();
     config.admin.enabled = true;
-    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
+    config.admin.socket = Some(socket_path.clone());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server =
-        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let bound = server.start().await.unwrap().socket.expect("socket bound");
 
-    let mut stream = tokio::net::TcpStream::connect(bound).await.unwrap();
+    let mut stream = tokio::net::UnixStream::connect(bound).await.unwrap();
     stream
         .write_all(
-            b"GET /non_existent_path HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            b"GET /non_existent_path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -1182,17 +1125,16 @@ async fn test_f12_bnd_admin_non_existent_route_returns_404() {
 
 #[tokio::test]
 async fn test_f12_bnd_admin_get_non_existent_tunnel_returns_404() {
-    let port = allocate_ephemeral_port();
+    let socket_path = temp_admin_socket_path();
     let mut config = MainConfig::default();
     config.admin.enabled = true;
-    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
+    config.admin.socket = Some(socket_path.clone());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server =
-        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let bound = server.start().await.unwrap().socket.expect("socket bound");
 
-    let client = AdminTestClient::new(bound, None);
+    let client = AdminTestClient::new(bound);
     let res = client.get_tunnel("ghost_id").await;
     assert!(res.is_err());
 
@@ -1201,17 +1143,16 @@ async fn test_f12_bnd_admin_get_non_existent_tunnel_returns_404() {
 
 #[tokio::test]
 async fn test_f12_bnd_admin_metric_not_found() {
-    let port = allocate_ephemeral_port();
+    let socket_path = temp_admin_socket_path();
     let mut config = MainConfig::default();
     config.admin.enabled = true;
-    config.admin.bind = Some(format!("127.0.0.1:{}", port).parse().unwrap());
+    config.admin.socket = Some(socket_path.clone());
 
     let manager = Arc::new(TunnelManager::new(config.clone(), Vec::new()).unwrap());
-    let server =
-        wpmulti::api::AdminServer::new(config.admin.bind, None, Arc::clone(&manager), None);
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
+    let server = wpmulti::api::AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let bound = server.start().await.unwrap().socket.expect("socket bound");
 
-    let client = AdminTestClient::new(bound, None);
+    let client = AdminTestClient::new(bound);
     let res = client.get_metric_value("non_existent_metric", &[]).await;
     assert!(res.is_err());
 
@@ -1225,8 +1166,7 @@ async fn test_f12_bnd_admin_metric_not_found() {
 #[test]
 fn test_f13_bnd_tui_empty_tunnel_list_no_panic() {
     let dummy_source = TuiDataSource {
-        admin_url: "http://127.0.0.1:9090".to_string(),
-        auth_token: None,
+        admin_url: "unix:///nonexistent/wpmulti.sock".to_string(),
     };
     let mut app = TuiApp::new(dummy_source, TuiSortField::Id);
     app.set_tunnels(Vec::new());
@@ -1241,8 +1181,7 @@ fn test_f13_bnd_tui_empty_tunnel_list_no_panic() {
 #[test]
 fn test_f13_bnd_tui_search_query_no_matches() {
     let dummy_source = TuiDataSource {
-        admin_url: "http://127.0.0.1:9090".to_string(),
-        auth_token: None,
+        admin_url: "unix:///nonexistent/wpmulti.sock".to_string(),
     };
     let mut app = TuiApp::new(dummy_source, TuiSortField::Id);
     let list = vec![wpmulti::core::TunnelSummary {
@@ -1274,8 +1213,7 @@ fn test_f13_bnd_tui_search_query_no_matches() {
 #[test]
 fn test_f13_bnd_tui_scroll_past_bounds() {
     let dummy_source = TuiDataSource {
-        admin_url: "http://127.0.0.1:9090".to_string(),
-        auth_token: None,
+        admin_url: "unix:///nonexistent/wpmulti.sock".to_string(),
     };
     let mut app = TuiApp::new(dummy_source, TuiSortField::Id);
     let list = vec![wpmulti::core::TunnelSummary {
@@ -1320,8 +1258,7 @@ fn test_f13_bnd_tui_format_bytes_extreme_values() {
 #[test]
 fn test_f13_bnd_tui_zero_size_terminal_rendering() {
     let dummy_source = TuiDataSource {
-        admin_url: "http://127.0.0.1:9090".to_string(),
-        auth_token: None,
+        admin_url: "unix:///nonexistent/wpmulti.sock".to_string(),
     };
     let mut app = TuiApp::new(dummy_source, TuiSortField::Id);
     let rendered = render_dashboard(&mut app, 0, 0);

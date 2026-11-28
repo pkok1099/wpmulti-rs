@@ -14,7 +14,6 @@ use crate::config::{
 use crate::core::ReloadReport;
 
 const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
-const KEEP_TOKEN_PLACEHOLDER: &str = "[KEEP]";
 
 /// Indicates whether a configuration setting takes effect immediately at runtime or after restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,9 +71,7 @@ pub enum ConfigField {
     PerTunnelOverrides,
     SharedListeners,
     AdminEnabled,
-    AdminBind,
     AdminSocket,
-    AdminAuthToken,
     TuiRefreshRateMs,
     TuiDefaultSort,
     HealthCheckThreshold,
@@ -88,7 +85,7 @@ pub enum ConfigField {
 
 impl ConfigField {
     /// Ordered list of all configuration rows rendered in the TUI Config tab.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 28] = [
         Self::GlobalConfigDir,
         Self::GlobalBindAddress,
         Self::GlobalLogLevel,
@@ -107,9 +104,7 @@ impl ConfigField {
         Self::PerTunnelOverrides,
         Self::SharedListeners,
         Self::AdminEnabled,
-        Self::AdminBind,
         Self::AdminSocket,
-        Self::AdminAuthToken,
         Self::TuiRefreshRateMs,
         Self::TuiDefaultSort,
         Self::HealthCheckThreshold,
@@ -150,9 +145,7 @@ impl ConfigField {
             // `restart_pending` can be found in the `GET /config` JSON.
             Self::SharedListeners => "shared_listener",
             Self::AdminEnabled => "admin.enabled",
-            Self::AdminBind => "admin.bind",
             Self::AdminSocket => "admin.socket",
-            Self::AdminAuthToken => "admin.auth_token",
             Self::TuiRefreshRateMs => "tui.refresh_rate_ms",
             Self::TuiDefaultSort => "tui.default_sort",
             Self::HealthCheckThreshold => "health_check.threshold",
@@ -195,9 +188,7 @@ impl ConfigField {
             | Self::PerTunnelOverrides
             | Self::SharedListeners
             | Self::AdminEnabled
-            | Self::AdminBind
-            | Self::AdminSocket
-            | Self::AdminAuthToken => ConfigApplyScope::Restart,
+            | Self::AdminSocket => ConfigApplyScope::Restart,
         }
     }
 
@@ -245,9 +236,7 @@ impl ConfigField {
             Self::PerTunnelOverrides => a.per_tunnel.overrides != b.per_tunnel.overrides,
             Self::SharedListeners => a.shared_listeners != b.shared_listeners,
             Self::AdminEnabled => a.admin.enabled != b.admin.enabled,
-            Self::AdminBind => a.admin.bind != b.admin.bind,
             Self::AdminSocket => a.admin.socket != b.admin.socket,
-            Self::AdminAuthToken => a.admin.auth_token != b.admin.auth_token,
             Self::TuiRefreshRateMs => a.tui.refresh_rate_ms != b.tui.refresh_rate_ms,
             Self::TuiDefaultSort => a.tui.default_sort != b.tui.default_sort,
             Self::HealthCheckThreshold => a.health_check.threshold != b.health_check.threshold,
@@ -311,9 +300,7 @@ impl ConfigField {
             }
             Self::SharedListeners => to.shared_listeners.clone_from(&from.shared_listeners),
             Self::AdminEnabled => to.admin.enabled = from.admin.enabled,
-            Self::AdminBind => to.admin.bind = from.admin.bind,
             Self::AdminSocket => to.admin.socket.clone_from(&from.admin.socket),
-            Self::AdminAuthToken => to.admin.auth_token.clone_from(&from.admin.auth_token),
             Self::TuiRefreshRateMs => to.tui.refresh_rate_ms = from.tui.refresh_rate_ms,
             Self::TuiDefaultSort => to.tui.default_sort = from.tui.default_sort,
             Self::HealthCheckThreshold => to.health_check.threshold = from.health_check.threshold,
@@ -359,21 +346,10 @@ impl ConfigField {
             Self::PerTunnelOverrides => format_overrides_summary(&cfg.per_tunnel.overrides),
             Self::SharedListeners => format_listeners_summary(&cfg.shared_listeners),
             Self::AdminEnabled => cfg.admin.enabled.to_string(),
-            Self::AdminBind => cfg
-                .admin
-                .bind
-                .map_or_else(|| "<none>".to_string(), |bind| bind.to_string()),
             Self::AdminSocket => cfg.admin.socket.as_ref().map_or_else(
                 || "<default>".to_string(),
                 |path| path.display().to_string(),
             ),
-            Self::AdminAuthToken => {
-                if cfg.admin.auth_token.is_some() {
-                    "[SET]".to_string()
-                } else {
-                    "<none>".to_string()
-                }
-            }
             Self::TuiRefreshRateMs => cfg.tui.refresh_rate_ms.to_string(),
             Self::TuiDefaultSort => format_sort_field(cfg.tui.default_sort).to_string(),
             Self::HealthCheckThreshold => cfg.health_check.threshold.to_string(),
@@ -395,13 +371,6 @@ impl ConfigField {
         match self {
             Self::PerTunnelOverrides => redacted_overrides_json(&cfg.per_tunnel.overrides),
             Self::SharedListeners => redacted_listeners_json(&cfg.shared_listeners),
-            Self::AdminAuthToken => {
-                if cfg.admin.auth_token.is_some() {
-                    KEEP_TOKEN_PLACEHOLDER.to_string()
-                } else {
-                    String::new()
-                }
-            }
             Self::LifecycleEagerTunnels => cfg.lifecycle.eager_tunnels.join(","),
             Self::DisabledTunnels => cfg.disabled_tunnels.join(","),
             Self::GlobalConfigDir
@@ -419,7 +388,6 @@ impl ConfigField {
             | Self::PerTunnelBaseSocks5Port
             | Self::PerTunnelBaseHttpPort
             | Self::AdminEnabled
-            | Self::AdminBind
             | Self::AdminSocket
             | Self::TuiRefreshRateMs
             | Self::TuiDefaultSort
@@ -492,9 +460,7 @@ impl ConfigField {
             | Self::PerTunnelBaseHttpPort
             | Self::PerTunnelOverrides
             | Self::SharedListeners
-            | Self::AdminBind
             | Self::AdminSocket
-            | Self::AdminAuthToken
             | Self::TuiRefreshRateMs
             | Self::HealthCheckThreshold
             | Self::HealthCheckCooldown
@@ -548,16 +514,8 @@ impl ConfigField {
             }
             Self::PerTunnelOverrides => apply_overrides_json(cfg, trimmed),
             Self::SharedListeners => apply_listeners_json(cfg, trimmed),
-            Self::AdminBind => {
-                cfg.admin.bind = parse_optional_socket_addr(trimmed)?;
-                Ok(())
-            }
             Self::AdminSocket => {
                 cfg.admin.socket = parse_socket_path(trimmed)?;
-                Ok(())
-            }
-            Self::AdminAuthToken => {
-                apply_auth_token(cfg, trimmed);
                 Ok(())
             }
             Self::TuiRefreshRateMs => {
@@ -853,15 +811,6 @@ fn parse_socket_addr(trimmed: &str) -> Result<SocketAddr, String> {
         .map_err(|_| format!("Invalid socket address '{trimmed}'"))
 }
 
-/// Parse an optional socket address: empty means "unset" (`None`).
-fn parse_optional_socket_addr(trimmed: &str) -> Result<Option<SocketAddr>, String> {
-    if trimmed.is_empty() {
-        Ok(None)
-    } else {
-        parse_socket_addr(trimmed).map(Some)
-    }
-}
-
 /// Parse an Admin socket path: empty means "use the default path"
 /// (`None`); otherwise an absolute path is required.
 fn parse_socket_path(trimmed: &str) -> Result<Option<PathBuf>, String> {
@@ -922,22 +871,6 @@ fn parse_string_list(trimmed: &str) -> Result<Vec<String>, String> {
         }
     }
     Ok(out)
-}
-
-fn apply_auth_token(cfg: &mut MainConfig, trimmed: &str) {
-    if trimmed == KEEP_TOKEN_PLACEHOLDER
-        || (!trimmed.is_empty() && is_redacted_secret_placeholder(trimmed))
-    {
-        return;
-    }
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("none")
-        || trimmed.eq_ignore_ascii_case("<none>")
-    {
-        cfg.admin.auth_token = None;
-    } else {
-        cfg.admin.auth_token = Some(trimmed.to_string());
-    }
 }
 
 fn find_listener_for_secret<'a>(

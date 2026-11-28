@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use common::{
     AdminTestClient, SharedListenerFixture, Socks5Target, TestEnvironment, WgConfBuilder,
-    WgPeerFixture, WpMultiTomlBuilder,
+    WgPeerFixture, WpMultiTomlBuilder, temp_admin_socket_path,
 };
 use etherparse::PacketBuilder;
 use gotatun::tun::IpRecv;
@@ -464,19 +464,15 @@ async fn test_pairwise_f12_admin_api_and_f11_lifecycle_control() {
     config.per_tunnel.enabled = false;
 
     let manager = Arc::new(TunnelManager::new(config, vec![conf]).unwrap());
-    let server = AdminServer::new(
-        Some("127.0.0.1:0".parse().unwrap()),
-        None,
-        Arc::clone(&manager),
-        Some("adm_secret".to_string()),
-    );
+    let socket_path = temp_admin_socket_path();
+    let server = AdminServer::new(Some(socket_path), Arc::clone(&manager));
     let bound = server
         .start()
         .await
         .expect("admin server start")
-        .tcp
-        .expect("tcp bound");
-    let client = AdminTestClient::new(bound, Some("adm_secret".to_string()));
+        .socket
+        .expect("socket bound");
+    let client = AdminTestClient::new(bound);
 
     // Verify initially dormant
     let tunnels = client.list_tunnels(None).await.unwrap();
@@ -527,14 +523,10 @@ async fn test_pairwise_f12_admin_api_and_f2_hot_reload() {
     assert_eq!(tunnels.len(), 1);
 
     let manager = Arc::new(TunnelManager::new(cfg, tunnels).unwrap());
-    let server = AdminServer::new(
-        Some("127.0.0.1:0".parse().unwrap()),
-        None,
-        Arc::clone(&manager),
-        None,
-    );
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
-    let client = AdminTestClient::new(bound, None);
+    let socket_path = temp_admin_socket_path();
+    let server = AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let bound = server.start().await.unwrap().socket.expect("socket bound");
+    let client = AdminTestClient::new(bound);
 
     let status = client.get_status().await.unwrap();
     assert_eq!(status["total_tunnels"], 1);
@@ -574,14 +566,10 @@ async fn test_pairwise_f13_tui_and_f12_admin_metrics() {
     entry.stats.rx_bytes.store(1048576, Ordering::Relaxed);
     entry.stats.tx_bytes.store(2097152, Ordering::Relaxed);
 
-    let server = AdminServer::new(
-        Some("127.0.0.1:0".parse().unwrap()),
-        None,
-        Arc::clone(&manager),
-        None,
-    );
-    let bound = server.start().await.unwrap().tcp.expect("tcp bound");
-    let client = AdminTestClient::new(bound, None);
+    let socket_path = temp_admin_socket_path();
+    let server = AdminServer::new(Some(socket_path), Arc::clone(&manager));
+    let bound = server.start().await.unwrap().socket.expect("socket bound");
+    let client = AdminTestClient::new(bound.clone());
 
     // Verify Prometheus metric export
     let rx_val = client
@@ -593,8 +581,7 @@ async fn test_pairwise_f13_tui_and_f12_admin_metrics() {
     // Verify TUI dashboard renders metrics (via the running Admin API,
     // the way `top` reads a daemon).
     let ds = TuiDataSource {
-        admin_url: format!("http://{bound}"),
-        auth_token: None,
+        admin_url: format!("unix://{}", bound.display()),
     };
     let mut app = TuiApp::new(ds, TuiSortField::Id);
     app.refresh().await.unwrap();

@@ -582,36 +582,21 @@ pub struct AdminSettings {
     #[serde(default = "default_false")]
     pub enabled: bool,
 
-    /// TCP bind address for the Admin API. `None` (the default) means
-    /// no TCP listener: the API is only reachable over its Unix socket
-    /// (see `socket`). Set this to opt into TCP — a token is required
-    /// on TCP, loopback included (audit run-3 #12).
-    #[serde(default)]
-    pub bind: Option<SocketAddr>,
-
     /// Unix socket path for the Admin API. `None` (the default) means
     /// the resolved default path (`$XDG_RUNTIME_DIR/wpmulti.sock`,
     /// else `/run/user/<uid>/wpmulti.sock`, else
     /// `$HOME/.wpmulti/wpmulti.sock`). The socket file is created
     /// mode 0600, so only the daemon's UID can connect — no token is
-    /// needed over the socket.
+    /// needed over the socket. The Admin API has no TCP listener.
     #[serde(default)]
     pub socket: Option<PathBuf>,
-
-    #[serde(default)]
-    pub auth_token: Option<String>,
 }
 
 impl std::fmt::Debug for AdminSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AdminSettings")
             .field("enabled", &self.enabled)
-            .field("bind", &self.bind)
             .field("socket", &self.socket)
-            .field(
-                "auth_token",
-                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
-            )
             .finish()
     }
 }
@@ -785,7 +770,7 @@ impl MainConfig {
         let mut listener_names = HashSet::new();
         let mut bound_addrs: Vec<SocketAddr> = Vec::new();
 
-        self.validate_admin_bind(&mut bound_addrs)?;
+        self.validate_admin_socket()?;
 
         for listener in &self.shared_listeners {
             if listener.name.trim().is_empty() {
@@ -823,17 +808,11 @@ impl MainConfig {
         Ok(())
     }
 
-    /// Validate the admin bind address (when enabled) and reserve it for conflict checks.
-    /// A missing TCP `bind` means no TCP listener (socket only), so
-    /// only a configured `bind` is validated and reserved.
-    fn validate_admin_bind(&self, bound_addrs: &mut Vec<SocketAddr>) -> Result<(), ConfigError> {
+    /// Validate the admin socket path (when enabled): it must be
+    /// absolute when set. There is no TCP listener to validate.
+    fn validate_admin_socket(&self) -> Result<(), ConfigError> {
         if !self.admin.enabled {
             return Ok(());
-        }
-        if self.admin.auth_token.as_deref() == Some("") {
-            return Err(ConfigError::Validation(
-                "admin.auth_token cannot be an empty string".into(),
-            ));
         }
         if let Some(socket) = &self.admin.socket
             && !socket.is_absolute()
@@ -841,21 +820,6 @@ impl MainConfig {
             return Err(ConfigError::Validation(
                 "admin.socket must be an absolute path".into(),
             ));
-        }
-        if let Some(bind) = self.admin.bind {
-            if bind.port() == 0 {
-                return Err(ConfigError::Validation(
-                    "admin.bind cannot use port 0 when admin is enabled".into(),
-                ));
-            }
-            if !bind.ip().is_loopback()
-                && self.admin.auth_token.as_deref().is_none_or(str::is_empty)
-            {
-                return Err(ConfigError::Validation(
-                    "admin.auth_token is required when admin.bind is not a loopback address".into(),
-                ));
-            }
-            bound_addrs.push(bind);
         }
         Ok(())
     }
@@ -1075,16 +1039,6 @@ impl MainConfig {
                     )));
                 }
             }
-            if self.admin.enabled
-                && let Some(admin_bind) = self.admin.bind
-                && admin_bind.port() == port_a
-                && Self::ips_overlap(a.bind.ip(), admin_bind.ip())
-            {
-                return Err(ConfigError::Validation(format!(
-                    "shared_listener '{}' ({}) conflicts with admin.bind ({})",
-                    a.name, a.bind, admin_bind
-                )));
-            }
         }
 
         if !self.per_tunnel.enabled {
@@ -1133,15 +1087,6 @@ impl MainConfig {
                     shared.name, shared.bind
                 )));
             }
-        }
-        if self.admin.enabled
-            && let Some(admin_bind) = self.admin.bind
-            && admin_bind.port() == port
-            && Self::ips_overlap(ded_ip, admin_bind.ip())
-        {
-            return Err(ConfigError::Validation(format!(
-                "{label} ({ded_ip}:{port}) conflicts with admin.bind ({admin_bind})"
-            )));
         }
         Ok(())
     }

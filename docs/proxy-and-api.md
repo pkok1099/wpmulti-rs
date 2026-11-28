@@ -131,13 +131,13 @@ curl -x http://random@127.0.0.1:8080 https://ifconfig.co
 
 Attach to a running daemon (requires `[admin] enabled = true`):
 ```bash
-wpmulti top --admin-url http://127.0.0.1:9090
+wpmulti top
 ```
-A loopback Admin API needs no token, so `wpmulti top` on the same machine just works.
+The Admin API is Unix-socket only (mode 0600, daemon's UID), so `wpmulti top` on the same machine just works with no token. Pass `--admin-url unix:///path/to/wpmulti.sock` only when the daemon uses a non-default socket path.
 
 ### Tabs
 
-The TUI has five tabs. Switch with `1`–`5`, `Tab` / `→` for the next tab, `←` for the previous tab (clicking a tab header with the mouse also works). `q` (or `Ctrl-C`) quits from any tab. The footer always shows the keys for the active tab. When `wpmulti top` cannot reach the Admin API (wrong `--admin-url`, daemon not running, wrong port), the dashboard stays open and keeps retrying, but the footer shows the connection error in red on every tab (for example `Failed to connect to Admin API at 'http://127.0.0.1:19999': Connection refused (os error 111)`) — an empty tunnel table under that warning means the daemon is unreachable, not that it has no tunnels.
+The TUI has five tabs. Switch with `1`–`5`, `Tab` / `→` for the next tab, `←` for the previous tab (clicking a tab header with the mouse also works). `q` (or `Ctrl-C`) quits from any tab. The footer always shows the keys for the active tab. When `wpmulti top` cannot reach the Admin API (wrong `--admin-url`, daemon not running), the dashboard stays open and keeps retrying, but the footer shows the connection error in red on every tab (for example `Failed to connect to Admin API at 'unix:///run/user/1000/wpmulti.sock': No such file or directory (os error 2)`) — an empty tunnel table under that warning means the daemon is unreachable, not that it has no tunnels.
 
 - **1: Tunnels** — the tunnel table (ID, STATE, HEALTH, CONNS, RX, TX, PORT, ENDPOINT), plus RX/TX totals and Pool Health. Keys: `j`/`k` or `↑`/`↓` move the selection (`PgUp`/`PgDn` jump 10 rows, `Home`/`End` first/last), `/` searches by ID or endpoint (`Enter`/`Esc` to finish; the filter applies as you type, and opening `/` starts a fresh search — to clear an active filter, press `Esc` with no prompt open, or `/` then `Enter` with an empty query; the footer shows `Esc:Clear filter` while a filter is active), `s` cycles the sort field (ID → Status → Conns → RX → TX), `a` activates the selected tunnel, `d` suspends it, `x` toggles it disabled/enabled, `X` opens a batch prompt to disable/enable several tunnels at once (`-` disables, `+` enables; e.g. `-1-200`, `+1-50`, `all`), `r` triggers a hot reload of tunnel configurations.
 - **2: Logs** — the daemon's recent log lines, color-coded by level (ERROR red, WARN yellow, INFO green, DEBUG cyan). Keys: `j`/`k` scroll, `f` cycles the level filter (ALL → ERROR → WARN → INFO → DEBUG), `c` clears the visible log buffer. The clear sticks in both modes: in remote `top` the lines cleared stay gone and only lines logged after the clear reappear on refresh.
@@ -153,15 +153,14 @@ Enable in `wpmulti.toml`:
 ```toml
 [admin]
 enabled = true
-bind = "127.0.0.1:9090"
-# auth_token = "optional-secret"
+# socket = "/run/user/1000/wpmulti.sock"  # optional; default is $XDG_RUNTIME_DIR/wpmulti.sock
 ```
 
 ### Endpoints
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` | `/health` | Healthcheck (`status`, `version`, `uptime_secs`). Like every other endpoint, it requires the `Authorization: Bearer` token when one is configured — it is not an open backdoor for probers or load balancers. |
+| `GET` | `/health` | Healthcheck (`status`, `version`, `uptime_secs`). The Admin API is Unix-socket only, so only the daemon's UID can reach it — it is not an open backdoor for probers or load balancers. |
 | `GET` | `/status` | Global summary (`total_tunnels`, `active_tunnels`, `suspended_tunnels`, `dormant_tunnels`, `disabled_tunnels`, `healthy_tunnels`, `unknown_tunnels`, `half_open_tunnels`, `unhealthy_tunnels`, `rx_bytes`, `tx_bytes`, `listeners`). A tunnel counts as `healthy` only after its first successful handshake or probe; before that it is `unknown`. Granting a UDP relay (`UDP ASSOCIATE`) does not count: binding a virtual socket proves nothing about the handshake, so it neither promotes the tunnel nor resets its failure count. |
 | `GET` | `/tunnels` | List all tunnels. Supports `?q=<filter>` and `?state=active\|suspended\|dormant` (also `activating`; matching is case-insensitive, so `?state=Active` works — a value that matches no state is rejected with HTTP 400 instead of silently returning an empty list). All timestamps in the API (`last_handshake`, `last_active_at`, …) are Unix epoch seconds; a value of `null` means it never happened. |
 | `GET` | `/tunnels/<id>` | Detailed summary for a single tunnel. |
@@ -170,17 +169,17 @@ bind = "127.0.0.1:9090"
 | `POST` | `/tunnels/<id>/disable` | Disable a tunnel (suspends it and excludes it from routing until enabled). If live sessions are running, the tunnel stays Active until they drain — the answer reports `disabled (pending: N active connection(s)...)` and the tunnel summary carries `disable_pending: true`; new connections are refused immediately. |
 | `POST` | `/tunnels/<id>/enable` | Re-enable a previously disabled tunnel. |
 | `POST` | `/tunnels/<id>/probe` | Force a WireGuard handshake with the tunnel's first peer and report the outcome (`id`, `ok`, `rtt_ms`, `message`). `ok` is `false` when the handshake fails or times out, even if the tunnel activated fine; 404 for an unknown tunnel. |
-| `GET` | `/config` | Current runtime configuration (secrets are redacted: `auth_token`, `global_password`, and per-tunnel passwords come back as `null`). |
+| `GET` | `/config` | Current runtime configuration (secrets are redacted: `global_password` and per-tunnel passwords come back as `null`). |
 | `POST` | `/config` | Apply a new runtime configuration (JSON body). **Partial update:** only the fields present in the body change; every omitted section keeps its current value (an array that *is* present, e.g. `shared_listener`, replaces that whole list). The answer is `{"status":"updated","restart_pending":[...]}` — `restart_pending` lists the changed settings that only take effect after a daemon restart (`[LIVE]` settings apply immediately, `[RESTART]` settings do not; the same tags the TUI Config tab shows). A request that changes `global.config_dir` is rejected with HTTP 400 — the Admin API must not redirect the directory the daemon loads `.conf` files from, so change `config_dir` by editing `wpmulti.toml` directly and restarting the daemon. A request that references a tunnel ID no loaded `.conf` provides (in `disabled_tunnels`, `eager_tunnels`, an override key, or a listener `pool`) is also rejected with HTTP 400, and nothing is saved. A successful save preserves the comments in `wpmulti.toml` (see `docs/configuration.md`). |
 | `POST` | `/tunnels/batch/disable` | Disable tunnels by JSON `{"target": "<id\|1\|1-200\|all>"}`. |
 | `POST` | `/tunnels/batch/enable` | Re-enable tunnels by JSON `{"target": "<id\|1\|1-200\|all>"}`. |
 | `POST` | `/reload` | Hot-reload `.conf` files from `config_dir` without restarting active tunnels. |
 | `GET` | `/metrics` | Prometheus text exposition metrics. |
 
-If `auth_token` is set, include `Authorization: Bearer <token>` in requests:
+Talk to the API with `curl` over the Unix socket (no token needed):
 ```bash
-curl -H "Authorization: Bearer my-token" http://127.0.0.1:9090/status
-curl -X POST http://127.0.0.1:9090/reload
+curl --unix-socket /run/user/1000/wpmulti.sock http://localhost/status
+curl --unix-socket /run/user/1000/wpmulti.sock -X POST -H 'Content-Type: application/json' http://localhost/reload
 ```
 
 ---

@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use common::{TestEnvironment, generate_245_cloned_wgcf_configs};
+use common::{TestEnvironment, generate_245_cloned_wgcf_configs, temp_admin_socket_path};
 use etherparse::PacketBuilder;
 use gotatun::tun::IpRecv;
 use gotatun::x25519::{PublicKey, StaticSecret};
@@ -738,8 +738,12 @@ fn test_cli_probe_json_stdout_pure_and_logs_to_stderr() {
 
 #[test]
 fn test_cli_top_without_terminal_reports_clear_error() {
+    // `top` without a terminal must fail at the TTY check, before any
+    // Admin API connection: pass a valid unix:// URL so the test exercises
+    // the terminal check, not the (removed) TCP endpoint rejection.
+    let admin_url = format!("unix://{}", temp_admin_socket_path().display());
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_wpmulti"))
-        .args(["top", "--admin-url", "http://127.0.0.1:9090"])
+        .args(["top", "--admin-url", &admin_url])
         .stdin(std::process::Stdio::null())
         .output()
         .expect("failed to execute wpmulti binary");

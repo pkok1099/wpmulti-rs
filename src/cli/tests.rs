@@ -110,22 +110,20 @@ fn test_cli_parse_top() {
     // (`resolve_admin_endpoint_url`), not by clap.
     let args_default = vec!["wpmulti", "top"];
     let cli_default = Cli::try_parse_from(args_default).expect("parse top default");
-    assert_eq!(
-        cli_default.command,
-        Commands::Top {
-            admin_url: None,
-            auth_token_file: None,
-        }
-    );
+    assert_eq!(cli_default.command, Commands::Top { admin_url: None });
 
     // Custom admin URL
-    let args_custom = vec!["wpmulti", "top", "--admin-url", "http://10.0.0.1:8080"];
+    let args_custom = vec![
+        "wpmulti",
+        "top",
+        "--admin-url",
+        "unix:///run/wpmulti/wpmulti.sock",
+    ];
     let cli_custom = Cli::try_parse_from(args_custom).expect("parse top custom");
     assert_eq!(
         cli_custom.command,
         Commands::Top {
-            admin_url: Some("http://10.0.0.1:8080".to_string()),
-            auth_token_file: None,
+            admin_url: Some("unix:///run/wpmulti/wpmulti.sock".to_string()),
         }
     );
 
@@ -141,7 +139,6 @@ fn test_cli_parse_top() {
         cli_unix.command,
         Commands::Top {
             admin_url: Some("unix:///run/user/1000/wpmulti.sock".to_string()),
-            auth_token_file: None,
         }
     );
 }
@@ -168,13 +165,17 @@ fn test_cli_parse_validate() {
 
 #[test]
 fn test_cli_parse_status() {
-    let args = vec!["wpmulti", "status", "--admin-url", "http://127.0.0.1:9090"];
+    let args = vec![
+        "wpmulti",
+        "status",
+        "--admin-url",
+        "unix:///run/user/1000/wpmulti.sock",
+    ];
     let cli = Cli::try_parse_from(args).expect("parse status");
     assert_eq!(
         cli.command,
         Commands::Status {
-            admin_url: Some("http://127.0.0.1:9090".to_string()),
-            auth_token_file: None,
+            admin_url: Some("unix:///run/user/1000/wpmulti.sock".to_string()),
         }
     );
 }
@@ -202,84 +203,6 @@ fn test_cli_parse_rejects_auth_token_flag() {
             "--auth-token must be rejected: {args:?}"
         );
     }
-}
-
-#[test]
-fn test_cli_parse_auth_token_file() {
-    // The non-interactive replacement for `--auth-token`: the token is
-    // read from a file (first line, trimmed) instead of argv, so it
-    // never appears in `/proc/<pid>/cmdline`.
-    let dir = tempdir().expect("tempdir");
-    let token_file = dir.path().join("admin-token.txt");
-    fs::write(&token_file, "dummy-token-from-file\n").expect("write token file");
-    let cli = Cli::try_parse_from([
-        "wpmulti",
-        "status",
-        "--auth-token-file",
-        token_file.to_str().expect("utf8 path"),
-    ])
-    .expect("parse status with --auth-token-file");
-    assert_eq!(
-        cli.command,
-        Commands::Status {
-            admin_url: None,
-            auth_token_file: Some(token_file),
-        }
-    );
-}
-
-#[test]
-fn test_read_auth_token_file_trims_first_line_only() {
-    use super::{read_auth_token_file, resolve_admin_token};
-
-    // Only the first line is the token; surrounding whitespace is
-    // trimmed and later lines are ignored.
-    let dir = tempdir().expect("tempdir");
-    let token_file = dir.path().join("admin-token.txt");
-    fs::write(&token_file, "  dummy-token-13  \nsecond-line-ignored\n").expect("write token file");
-    assert_eq!(
-        read_auth_token_file(&token_file).expect("read token file"),
-        Some("dummy-token-13".to_string())
-    );
-
-    // An empty / whitespace-only file means "no token".
-    let empty_file = dir.path().join("empty-token.txt");
-    fs::write(&empty_file, "  \n\n").expect("write empty token file");
-    assert_eq!(
-        read_auth_token_file(&empty_file).expect("read empty file"),
-        None
-    );
-
-    // A missing file is an error, not a silent fallback to no token:
-    // silently running without auth against a protected Admin API
-    // would only fail later with a confusing 401.
-    let missing = dir.path().join("does-not-exist.txt");
-    let err = read_auth_token_file(&missing).expect_err("missing token file must error");
-    assert!(err.contains("does-not-exist.txt"), "error was: {err}");
-    assert!(
-        !err.contains("dummy-token-13"),
-        "error must never echo the token: {err}"
-    );
-
-    // Precedence: the file wins over the environment variable; without
-    // a file the env var is used; with neither there is no token.
-    assert_eq!(
-        resolve_admin_token(Some(token_file), Some("env-token".to_string()))
-            .expect("resolve with file"),
-        Some("dummy-token-13".to_string())
-    );
-    assert_eq!(
-        resolve_admin_token(None, Some("env-token".to_string())).expect("resolve with env"),
-        Some("env-token".to_string())
-    );
-    assert_eq!(
-        resolve_admin_token(None, Some(String::new())).expect("resolve with empty env"),
-        None
-    );
-    assert_eq!(
-        resolve_admin_token(None, None).expect("resolve with neither"),
-        None
-    );
 }
 
 #[test]
@@ -687,13 +610,11 @@ AllowedIPs = 0.0.0.0/0
     let tunnel: TunnelConfig = load_tunnel_config_from_str("graceful-tun", wg_conf).unwrap();
     let manager = Arc::new(TunnelManager::new(cfg, vec![tunnel]).unwrap());
 
-    let admin_server = AdminServer::new(
-        Some("127.0.0.1:0".parse().unwrap()),
-        None,
-        Arc::clone(&manager),
-        None,
-    );
-    let admin_addr = admin_server.start().await.unwrap().tcp.expect("tcp bound");
+    let admin_dir = tempdir().expect("tempdir");
+    let admin_sock = admin_dir.path().join("wpmulti.sock");
+    let admin_server = AdminServer::new(Some(admin_sock.clone()), Arc::clone(&manager));
+    let listen = admin_server.start().await.unwrap();
+    assert_eq!(listen.socket.as_deref(), Some(admin_sock.as_path()));
     manager.start().await.unwrap();
 
     // Give ActiveProber a tick to start probing the unreachable peer
@@ -701,7 +622,7 @@ AllowedIPs = 0.0.0.0/0
 
     // Hold open stalled connections on both proxy listener and Admin API
     let _stalled_proxy = tokio::net::TcpStream::connect(proxy_bind).await.unwrap();
-    let _stalled_admin = tokio::net::TcpStream::connect(admin_addr).await.unwrap();
+    let _stalled_admin = tokio::net::UnixStream::connect(&admin_sock).await.unwrap();
 
     let drain_timeout = Duration::from_millis(150);
     let t0 = Instant::now();
@@ -719,7 +640,7 @@ AllowedIPs = 0.0.0.0/0
 
     // Listeners and Admin API must refuse new connections immediately
     assert!(tokio::net::TcpStream::connect(proxy_bind).await.is_err());
-    assert!(tokio::net::TcpStream::connect(admin_addr).await.is_err());
+    assert!(tokio::net::UnixStream::connect(&admin_sock).await.is_err());
 
     // Tunnel & netstack must be cleanly closed and dormant
     let entry = manager.registry().get("graceful-tun").unwrap();
@@ -904,16 +825,16 @@ fn test_admin_api_call_error_wording() {
     // instead of wrapping it a second time.
     assert_eq!(
         admin_api_call_error(
-            "Failed to connect to Admin API at 'http://127.0.0.1:9090': Connection refused (os error 111)"
+            "Failed to connect to Admin API at 'unix:///nonexistent/wpmulti.sock': No such file or directory (os error 2)"
                 .to_string()
         ),
-        "Failed to connect to Admin API at 'http://127.0.0.1:9090': Connection refused (os error 111)"
+        "Failed to connect to Admin API at 'unix:///nonexistent/wpmulti.sock': No such file or directory (os error 2)"
     );
     assert_eq!(
         admin_api_call_error(
-            "Timed out connecting to Admin API at 'http://127.0.0.1:9090'".to_string()
+            "Timed out connecting to Admin API at 'unix:///nonexistent/wpmulti.sock'".to_string()
         ),
-        "Timed out connecting to Admin API at 'http://127.0.0.1:9090'"
+        "Timed out connecting to Admin API at 'unix:///nonexistent/wpmulti.sock'"
     );
     // Anything else is a genuine reachability failure.
     assert_eq!(

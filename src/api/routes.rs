@@ -1,7 +1,6 @@
 //! HTTP routing and request dispatch for the Admin REST API.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -73,31 +72,6 @@ impl HttpResponse {
         }
     }
 
-    /// Construct a 401 Unauthorized response.
-    pub fn unauthorized() -> Self {
-        let body = serde_json::to_vec(&json!({ "error": "unauthorized" })).unwrap_or_default();
-        Self {
-            status: 401,
-            reason: "Unauthorized",
-            content_type: "application/json",
-            body,
-        }
-    }
-
-    /// Construct a 429 Too Many Requests response (audit run-3 #1:
-    /// source IP rate-limited after repeated failed credentials).
-    pub fn too_many_requests() -> Self {
-        let body =
-            serde_json::to_vec(&json!({ "error": "too many failed authentication attempts" }))
-                .unwrap_or_default();
-        Self {
-            status: 429,
-            reason: "Too Many Requests",
-            content_type: "application/json",
-            body,
-        }
-    }
-
     /// Construct a 404 Not Found response.
     pub fn not_found(msg: &str) -> Self {
         let body = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
@@ -115,17 +89,6 @@ impl HttpResponse {
         Self {
             status: 405,
             reason: "Method Not Allowed",
-            content_type: "application/json",
-            body,
-        }
-    }
-
-    /// Construct a 403 Forbidden response.
-    pub fn forbidden(msg: &str) -> Self {
-        let body = serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default();
-        Self {
-            status: 403,
-            reason: "Forbidden",
             content_type: "application/json",
             body,
         }
@@ -270,73 +233,6 @@ fn parse_query_params(query: Option<&str>) -> HashMap<String, String> {
         }
     }
     map
-}
-
-fn is_authorized(req: &HttpRequest, auth_token: Option<&str>) -> bool {
-    let Some(expected_token) = auth_token else {
-        return true;
-    };
-    if expected_token.is_empty() {
-        return false;
-    }
-    let Some(h) = req.headers.get("authorization") else {
-        return false;
-    };
-    let Some((scheme, token)) = h.split_once(' ') else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("bearer")
-        || token.is_empty()
-        || token
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return false;
-    }
-    crate::proxy::router::constant_time_eq_str(token, expected_token)
-}
-
-/// Admin credential gate with per-source-IP failed-attempt accounting
-/// (audit run-3 #1).
-///
-/// Returns `Ok(())` when the request is authorized, `Err(response)`
-/// with the rejection otherwise: `429` when the source IP is
-/// rate-limited, `401` for a wrong token. Only requests that actually
-/// present an `Authorization` header are counted — a missing header
-/// presents nothing to guess — and only while a token is configured:
-/// with no token there is no credential to guess. A presented valid
-/// token clears the source's failure record.
-fn admin_auth_gate(
-    req: &HttpRequest,
-    auth_token: Option<&str>,
-    peer_ip: Option<IpAddr>,
-) -> Result<(), HttpResponse> {
-    use crate::proxy::router::SHARED_FAILED_AUTH_LIMITER;
-
-    let presented = req.headers.contains_key("authorization");
-    if let Some(ip) = peer_ip
-        && auth_token.is_some()
-        && presented
-        && SHARED_FAILED_AUTH_LIMITER.is_blocked(ip)
-    {
-        return Err(HttpResponse::too_many_requests());
-    }
-    if !is_authorized(req, auth_token) {
-        if let Some(ip) = peer_ip
-            && auth_token.is_some()
-            && presented
-        {
-            SHARED_FAILED_AUTH_LIMITER.note_failure(ip);
-        }
-        return Err(HttpResponse::unauthorized());
-    }
-    if let Some(ip) = peer_ip
-        && auth_token.is_some()
-        && presented
-    {
-        SHARED_FAILED_AUTH_LIMITER.note_success(ip);
-    }
-    Ok(())
 }
 
 fn handle_status_request(manager: &Arc<TunnelManager>, uptime_secs: u64) -> HttpResponse {
@@ -581,15 +477,6 @@ async fn handle_tunnel_subroute(
     }
 }
 
-fn is_allowed_unauthenticated_host(host_header: &str) -> bool {
-    let trimmed = host_header.trim();
-    let host_only = trimmed.strip_prefix('[').map_or_else(
-        || trimmed.split_once(':').map_or(trimmed, |(h, _)| h),
-        |rest| rest.split_once(']').map_or(trimmed, |(h, _)| h),
-    );
-    host_only.eq_ignore_ascii_case("localhost") || host_only.parse::<IpAddr>().is_ok()
-}
-
 fn has_json_content_type(req: &HttpRequest) -> bool {
     req.headers.get("content-type").is_some_and(|ct| {
         ct.split(';')
@@ -599,45 +486,15 @@ fn has_json_content_type(req: &HttpRequest) -> bool {
 }
 
 /// Core routing function for incoming Admin REST API requests.
+///
+/// Every request arrives over the daemon's Unix socket (mode 0600,
+/// daemon's UID): the socket file itself is the authentication, so
+/// there is no token gate and no Host check here.
 pub async fn handle_admin_request(
     req: &HttpRequest,
     manager: &Arc<TunnelManager>,
-    auth_token: Option<&str>,
     uptime_secs: u64,
 ) -> HttpResponse {
-    handle_admin_request_with_peer(req, manager, auth_token, uptime_secs, None, false).await
-}
-
-/// Core routing function for incoming Admin REST API requests with
-/// the peer IP for failed-attempt accounting; `None` skips limiting.
-///
-/// `trusted_local` is true only for connections that arrived over the
-/// daemon's Unix socket: the socket file is mode 0600 and owned by the
-/// daemon's UID, so only that UID can connect, and that identity is
-/// the authentication — neither the Host check nor the token gate
-/// applies. TCP connections are never trusted, loopback included
-/// (audit run-3 #12).
-pub async fn handle_admin_request_with_peer(
-    req: &HttpRequest,
-    manager: &Arc<TunnelManager>,
-    auth_token: Option<&str>,
-    uptime_secs: u64,
-    peer_ip: Option<IpAddr>,
-    trusted_local: bool,
-) -> HttpResponse {
-    if !trusted_local {
-        if auth_token.is_none()
-            && let Some(host) = req.headers.get("host")
-            && !is_allowed_unauthenticated_host(host)
-        {
-            return HttpResponse::forbidden("Invalid Host header for unauthenticated Admin API");
-        }
-
-        if let Err(response) = admin_auth_gate(req, auth_token, peer_ip) {
-            return response;
-        }
-    }
-
     let method = req.method.as_str();
     let path = req.path.as_str();
 
@@ -665,11 +522,10 @@ pub async fn handle_admin_request_with_peer(
             // cannot carry `application/json`: the browser either sends
             // a simple content type or fires a CORS preflight this
             // server does not answer. Requiring JSON here is what keeps
-            // a website visited by the operator from firing a reload
-            // when no admin token is configured, exactly like
-            // `POST /config` and the batch toggle already do. The
-            // first-party client sends this header on every POST
-            // (see `admin_http_request_with_body`).
+            // a website visited by the operator from firing a reload,
+            // exactly like `POST /config` and the batch toggle already
+            // do. The first-party client sends this header on every
+            // POST (see `admin_http_request_with_body`).
             if !has_json_content_type(req) {
                 return HttpResponse::bad_request("Content-Type must be application/json");
             }
@@ -838,9 +694,6 @@ fn redact_config_secrets(mut cfg: crate::config::MainConfig) -> crate::config::M
     // secret and an empty editor when none is set. Posting the
     // placeholder back preserves the original secret (see
     // `should_preserve_secret`).
-    if cfg.admin.auth_token.is_some() {
-        cfg.admin.auth_token = Some(REDACTED_PLACEHOLDER.to_string());
-    }
     for l in &mut cfg.shared_listeners {
         if l.global_password.is_some() {
             l.global_password = Some(REDACTED_PLACEHOLDER.to_string());
@@ -884,12 +737,6 @@ fn preserve_config_secrets(
         .global
         .config_dir
         .clone_from(&existing.global.config_dir);
-    if should_preserve_secret(new_cfg.admin.auth_token.as_deref()) {
-        new_cfg
-            .admin
-            .auth_token
-            .clone_from(&existing.admin.auth_token);
-    }
     for l in &mut new_cfg.shared_listeners {
         if should_preserve_secret(l.global_password.as_deref()) {
             l.global_password = find_matching_listener(l, &existing.shared_listeners)

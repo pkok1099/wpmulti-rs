@@ -64,8 +64,7 @@ pool = "all"
 
 [admin]
 enabled = true
-bind = "127.0.0.1:9090"
-# auth_token = "my-bearer-token"    # optional Bearer token for Admin API
+# socket = "/run/user/1000/wpmulti.sock"  # optional; default is $XDG_RUNTIME_DIR/wpmulti.sock
 
 [tui]
 refresh_rate_ms = 500

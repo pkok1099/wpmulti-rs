@@ -48,8 +48,8 @@ pool = "all"
 
 [admin]
 enabled = false
-bind = "127.0.0.1:9090"
-# auth_token = "change-me"
+# Admin API is Unix-socket only (default $HOME/.wpmulti/wpmulti.sock);
+# set `socket` to override the path. There is no TCP listener and no token.
 
 [tui]
 refresh_rate_ms = 1000

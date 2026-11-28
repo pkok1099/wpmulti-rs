@@ -1,23 +1,19 @@
-use std::net::SocketAddr;
+use std::path::PathBuf;
 use tokio::io::AsyncWriteExt;
 
 use super::http_client::read_http_headers;
 
 pub struct AdminTestClient {
-    admin_addr: SocketAddr,
-    auth_token: Option<String>,
+    socket_path: PathBuf,
 }
 
 impl AdminTestClient {
-    pub fn new(admin_addr: SocketAddr, auth_token: Option<String>) -> Self {
-        Self {
-            admin_addr,
-            auth_token,
-        }
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self { socket_path }
     }
 
-    pub fn admin_addr(&self) -> SocketAddr {
-        self.admin_addr
+    pub fn socket_path(&self) -> &std::path::Path {
+        &self.socket_path
     }
 
     /// Send HTTP request and parse JSON response body
@@ -27,15 +23,10 @@ impl AdminTestClient {
         path: &str,
         body_json: Option<&serde_json::Value>,
     ) -> std::io::Result<(u16, serde_json::Value)> {
-        let mut stream = tokio::net::TcpStream::connect(self.admin_addr).await?;
+        let mut stream = tokio::net::UnixStream::connect(&self.socket_path).await?;
 
-        let mut req = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-            method, path, self.admin_addr
-        );
-        if let Some(token) = &self.auth_token {
-            req.push_str(&format!("Authorization: Bearer {}\r\n", token));
-        }
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
 
         let body_bytes = match body_json {
             Some(v) => {
@@ -168,16 +159,9 @@ impl AdminTestClient {
 
     /// GET /metrics (Prometheus exposition format)
     pub async fn get_metrics(&self) -> std::io::Result<String> {
-        let mut stream = tokio::net::TcpStream::connect(self.admin_addr).await?;
+        let mut stream = tokio::net::UnixStream::connect(&self.socket_path).await?;
 
-        let mut req = format!(
-            "GET /metrics HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-            self.admin_addr
-        );
-        if let Some(token) = &self.auth_token {
-            req.push_str(&format!("Authorization: Bearer {}\r\n", token));
-        }
-        req.push_str("\r\n");
+        let req = "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
         stream.write_all(req.as_bytes()).await?;
         let (status, _reason, _headers, body) = read_http_headers(&mut stream).await?;

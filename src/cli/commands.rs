@@ -436,10 +436,9 @@ fn load_tunnels_for_run(config_dir: &Path) -> Result<Vec<TunnelConfig>, String> 
     Ok(partial.configs)
 }
 
-/// Start the Admin API server for `run`: the Unix socket is the
-/// default local transport (resolved from `[admin] socket`, else the
-/// default path), while TCP is opt-in via `[admin] bind` and keeps its
-/// token requirement. `None` when `[admin] enabled` is false.
+/// Start the Admin API server for `run`: the Unix socket is the only
+/// transport (resolved from `[admin] socket`, else the default path).
+/// `None` when `[admin] enabled` is false.
 async fn start_admin_server(
     config: &MainConfig,
     manager: &Arc<TunnelManager>,
@@ -452,30 +451,12 @@ async fn start_admin_server(
             "cannot determine the Admin API socket path: set $XDG_RUNTIME_DIR or $HOME, or set [admin] socket explicitly".to_string()
         },
     )?;
-    let srv = AdminServer::new(
-        config.admin.bind,
-        Some(socket_path),
-        Arc::clone(manager),
-        config.admin.auth_token.clone(),
-    );
+    let srv = AdminServer::new(Some(socket_path), Arc::clone(manager));
     let listen = srv.start().await?;
-    match (&listen.tcp, &listen.socket) {
-        (Some(addr), Some(path)) => {
-            tracing::info!(
-                "Admin API listening on unix socket {} and http://{}",
-                path.display(),
-                addr
-            );
-        }
-        (None, Some(path)) => {
-            tracing::info!("Admin API listening on unix socket {}", path.display());
-        }
-        (Some(addr), None) => {
-            tracing::info!("Admin HTTP API listening on http://{addr}");
-        }
-        (None, None) => {
-            tracing::info!("Admin API enabled but no listener was configured");
-        }
+    if let Some(path) = &listen.socket {
+        tracing::info!("Admin API listening on unix socket {}", path.display());
+    } else {
+        tracing::info!("Admin API enabled but no listener was configured");
     }
     Ok(Some(srv))
 }
@@ -722,12 +703,10 @@ pub fn cmd_validate(
 /// Execute the `wpmulti status` command: fetches daemon status from Admin API and prints to stdout.
 pub async fn cmd_status(
     admin_url: String,
-    auth_token: Option<String>,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    let body =
-        crate::tui::app::admin_http_request(&admin_url, "GET", "/status", auth_token.as_deref())
-            .await
-            .map_err(std::io::Error::other)?;
+    let body = crate::tui::app::admin_http_request(&admin_url, "GET", "/status")
+        .await
+        .map_err(std::io::Error::other)?;
 
     let val: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| format!("Failed to parse JSON response: {e}"))?;
@@ -741,14 +720,8 @@ pub async fn cmd_status(
 }
 
 /// Execute the `wpmulti top` command: launches the standalone interactive TUI monitor.
-pub async fn cmd_top(
-    admin_url: String,
-    auth_token: Option<String>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let source = TuiDataSource {
-        admin_url,
-        auth_token,
-    };
+pub async fn cmd_top(admin_url: String) -> Result<(), Box<dyn std::error::Error>> {
+    let source = TuiDataSource { admin_url };
     let app = TuiApp::new(source, crate::config::TuiSortField::Id);
     run_terminal_tui(app, 500).await?;
     Ok(())
@@ -774,7 +747,6 @@ pub async fn cmd_toggle_tunnels(
     target: String,
     disabled: bool,
     admin_url: String,
-    auth_token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = if disabled {
         "/tunnels/batch/disable"
@@ -782,15 +754,9 @@ pub async fn cmd_toggle_tunnels(
         "/tunnels/batch/enable"
     };
     let body = serde_json::to_vec(&serde_json::json!({ "target": target }))?;
-    let resp = crate::tui::app::admin_http_request_with_body(
-        &admin_url,
-        "POST",
-        path,
-        auth_token.as_deref(),
-        Some(&body),
-    )
-    .await
-    .map_err(admin_api_call_error)?;
+    let resp = crate::tui::app::admin_http_request_with_body(&admin_url, "POST", path, Some(&body))
+        .await
+        .map_err(admin_api_call_error)?;
     let val: serde_json::Value = serde_json::from_slice(&resp)?;
     let count = val
         .get("count")

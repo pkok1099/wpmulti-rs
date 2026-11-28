@@ -492,7 +492,7 @@ async fn test_admin_api_health_visibility() {
         headers: HashMap::new(),
         body: Vec::new(),
     };
-    let resp = handle_admin_request(&req_status, &manager, None, 10).await;
+    let resp = handle_admin_request(&req_status, &manager, 10).await;
     assert_eq!(resp.status, 200);
 
     let val: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
@@ -509,7 +509,7 @@ async fn test_admin_api_health_visibility() {
         headers: HashMap::new(),
         body: Vec::new(),
     };
-    let resp_tunnels = handle_admin_request(&req_tunnels, &manager, None, 10).await;
+    let resp_tunnels = handle_admin_request(&req_tunnels, &manager, 10).await;
     assert_eq!(resp_tunnels.status, 200);
     let tunnels_json: Vec<serde_json::Value> = serde_json::from_slice(&resp_tunnels.body).unwrap();
     let tun_fail_json = tunnels_json.iter().find(|t| t["id"] == "tun-fail").unwrap();
@@ -524,7 +524,7 @@ async fn test_admin_api_health_visibility() {
         headers: HashMap::new(),
         body: Vec::new(),
     };
-    let resp_metrics = handle_admin_request(&req_metrics, &manager, None, 10).await;
+    let resp_metrics = handle_admin_request(&req_metrics, &manager, 10).await;
     assert_eq!(resp_metrics.status, 200);
     let metrics_text = String::from_utf8(resp_metrics.body).unwrap();
 

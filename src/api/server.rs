@@ -1,7 +1,10 @@
 //! Embedded asynchronous HTTP Admin REST API server.
+//!
+//! The Admin API is served over a Unix socket only (mode 0600, owned
+//! by the daemon's UID): the socket file itself is the authentication,
+//! so no bearer token exists. TCP support was removed — see
+//! `AdminServer::new`.
 
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -18,24 +20,25 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
-use crate::api::routes::{HttpResponse, handle_admin_request_with_peer, parse_http_request};
+use crate::api::routes::{HttpResponse, handle_admin_request, parse_http_request};
 use crate::core::TunnelManager;
 
-/// What [`AdminServer::start`] bound: the TCP address when a TCP
-/// listener was configured, and the Unix socket path when one was.
+/// What [`AdminServer::start`] bound: the Unix socket path, when one
+/// was configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminListenInfo {
-    pub tcp: Option<SocketAddr>,
     pub socket: Option<PathBuf>,
 }
 
 /// Embedded HTTP Admin REST API server.
+///
+/// Serves over the daemon's Unix socket only. There is no TCP
+/// listener and no token: only the daemon's UID can connect to the
+/// socket file (mode 0600).
 #[derive(Debug)]
 pub struct AdminServer {
-    tcp_bind: Option<SocketAddr>,
     socket_path: Option<PathBuf>,
     manager: Arc<TunnelManager>,
-    auth_token: Option<String>,
     start_time: Instant,
     shutdown_tx: watch::Sender<bool>,
     drain_timeout_ms: Arc<AtomicU64>,
@@ -45,22 +48,13 @@ pub struct AdminServer {
 impl AdminServer {
     /// Construct a new [`AdminServer`].
     ///
-    /// `tcp_bind` is the optional TCP listen address (`None` means no
-    /// TCP listener); `socket_path` is the optional Unix socket path
-    /// (`None` means no socket listener). At least one must be `Some`
-    /// for [`AdminServer::start`] to serve anything.
-    pub fn new(
-        tcp_bind: Option<SocketAddr>,
-        socket_path: Option<PathBuf>,
-        manager: Arc<TunnelManager>,
-        auth_token: Option<String>,
-    ) -> Self {
+    /// `socket_path` is the Unix socket path (`None` means no socket
+    /// listener, so [`AdminServer::start`] serves nothing).
+    pub fn new(socket_path: Option<PathBuf>, manager: Arc<TunnelManager>) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
-            tcp_bind,
             socket_path,
             manager,
-            auth_token,
             start_time: Instant::now(),
             shutdown_tx,
             drain_timeout_ms: Arc::new(AtomicU64::new(500)),
@@ -74,7 +68,7 @@ impl AdminServer {
     }
 
     /// Start listening and accepting incoming administrative HTTP connections.
-    /// Returns what was bound (useful when TCP was configured with port `0`).
+    /// Returns what was bound.
     pub async fn start(&self) -> Result<AdminListenInfo, std::io::Error> {
         if self.task_handle.lock().is_some() {
             return Err(std::io::Error::new(
@@ -83,17 +77,6 @@ impl AdminServer {
             ));
         }
         let _ = self.shutdown_tx.send(false);
-
-        let tcp_listener = match self.tcp_bind {
-            Some(addr) => Some(TcpListener::bind(addr).await.map_err(|e| {
-                std::io::Error::new(e.kind(), format!("failed to bind Admin API on {addr}: {e}"))
-            })?),
-            None => None,
-        };
-        let tcp_addr = match &tcp_listener {
-            Some(listener) => Some(listener.local_addr()?),
-            None => None,
-        };
 
         #[cfg(unix)]
         let unix_listener = match &self.socket_path {
@@ -111,7 +94,6 @@ impl AdminServer {
         let unix_listener: Option<()> = None;
 
         let manager = Arc::clone(&self.manager);
-        let auth_token = self.auth_token.clone();
         let start_time = self.start_time;
         let drain_timeout_ms = Arc::clone(&self.drain_timeout_ms);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
@@ -120,16 +102,7 @@ impl AdminServer {
             let acceptor = AdminClientAcceptor {
                 conn_sem: Arc::new(tokio::sync::Semaphore::new(MAX_ADMIN_CONNS_GENERAL)),
                 reserve_sem: Arc::new(tokio::sync::Semaphore::new(ADMIN_RESERVED_CONNS)),
-                // Live per-IP connection counts: one peer may hold at most
-                // `MAX_ADMIN_CONNS_PER_IP` slots, so a single Slowloris peer
-                // cannot take all 64 slots (audit run-1,
-                // `admin-http-parse:slowloris-connection-slot-exhaustion`).
-                // The accept loop is a single task, but the counts are also
-                // decremented by the spawned client tasks, hence the shared
-                // map (lock is never held across an `.await`).
-                per_ip_counts: Arc::new(Mutex::new(HashMap::new())),
                 manager,
-                auth_token,
                 start_time,
             };
             let mut client_tasks = tokio::task::JoinSet::new();
@@ -148,19 +121,11 @@ impl AdminServer {
                             break;
                         }
                     }
-                    res = accept_either(tcp_listener.as_ref(), unix_listener.as_ref()) => {
+                    res = accept_either(unix_listener.as_ref()) => {
                         match res {
-                            Ok(AcceptedAdminConn::Tcp(stream, peer_addr)) => {
-                                acceptor.spawn_client(
-                                    &mut client_tasks,
-                                    stream,
-                                    Some(peer_addr.ip()),
-                                    false,
-                                );
-                            }
                             #[cfg(unix)]
                             Ok(AcceptedAdminConn::Unix(stream)) => {
-                                acceptor.spawn_client(&mut client_tasks, stream, None, true);
+                                acceptor.spawn_client(&mut client_tasks, stream);
                             }
                             Err(e) => {
                                 if !handle_accept_error(&e).await {
@@ -172,7 +137,6 @@ impl AdminServer {
                 }
             }
 
-            drop(tcp_listener);
             #[cfg(unix)]
             drop(unix_listener);
             let drain_dur = Duration::from_millis(drain_timeout_ms.load(Ordering::Relaxed));
@@ -181,7 +145,6 @@ impl AdminServer {
 
         *self.task_handle.lock() = Some(task);
         Ok(AdminListenInfo {
-            tcp: tcp_addr,
             socket: self.socket_path.clone(),
         })
     }
@@ -286,17 +249,6 @@ async fn bind_admin_unix_socket(path: &Path) -> Result<UnixListener, std::io::Er
     Ok(listener)
 }
 
-/// Accept one TCP connection, or pend forever when no TCP listener is
-/// configured (so the `select!` arm never fires spuriously).
-async fn accept_tcp(
-    listener: Option<&TcpListener>,
-) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
-    match listener {
-        Some(listener) => listener.accept().await,
-        None => std::future::pending().await,
-    }
-}
-
 /// Accept one Unix socket connection, or pend forever when no socket
 /// listener is configured.
 #[cfg(unix)]
@@ -309,43 +261,27 @@ async fn accept_unix(
     }
 }
 
-/// One accepted Admin API connection: plain TCP, or a Unix socket
-/// connection (Unix only). The accept loop selects on a single
-/// `accept_either` future because `tokio::select!` does not accept
-/// `#[cfg]` on its arms.
+/// One accepted Admin API connection: a Unix socket connection
+/// (Unix only). The accept loop selects on a single `accept_either`
+/// future because `tokio::select!` does not accept `#[cfg]` on its arms.
 enum AcceptedAdminConn {
-    Tcp(tokio::net::TcpStream, SocketAddr),
     #[cfg(unix)]
     Unix(UnixStream),
 }
 
-/// Accept the next Admin API connection from either listener.
-/// Each side pends forever when its listener is not configured, so a
-/// socket-only or TCP-only server works unchanged.
+/// Accept the next Admin API connection from the Unix socket listener.
+/// Pends forever when no listener is configured, so a socket-less
+/// server works unchanged.
 #[cfg(unix)]
-async fn accept_either(
-    tcp: Option<&TcpListener>,
-    unix: Option<&UnixListener>,
-) -> std::io::Result<AcceptedAdminConn> {
-    tokio::select! {
-        biased;
-        res = accept_tcp(tcp) => {
-            res.map(|(stream, peer_addr)| AcceptedAdminConn::Tcp(stream, peer_addr))
-        }
-        res = accept_unix(unix) => {
-            res.map(|(stream, _peer_addr)| AcceptedAdminConn::Unix(stream))
-        }
-    }
+async fn accept_either(unix: Option<&UnixListener>) -> std::io::Result<AcceptedAdminConn> {
+    accept_unix(unix)
+        .await
+        .map(|(stream, _peer_addr)| AcceptedAdminConn::Unix(stream))
 }
 
 #[cfg(not(unix))]
-async fn accept_either(
-    tcp: Option<&TcpListener>,
-    _unix: Option<&()>,
-) -> std::io::Result<AcceptedAdminConn> {
-    accept_tcp(tcp)
-        .await
-        .map(|(stream, peer_addr)| AcceptedAdminConn::Tcp(stream, peer_addr))
+async fn accept_either(_unix: Option<&()>) -> std::io::Result<AcceptedAdminConn> {
+    std::future::pending().await
 }
 
 /// Handle one accept error: `true` keeps serving (after a short
@@ -371,48 +307,26 @@ async fn handle_accept_error(e: &std::io::Error) -> bool {
 struct AdminClientAcceptor {
     conn_sem: Arc<tokio::sync::Semaphore>,
     reserve_sem: Arc<tokio::sync::Semaphore>,
-    per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     manager: Arc<TunnelManager>,
-    auth_token: Option<String>,
     start_time: Instant,
 }
 
 impl AdminClientAcceptor {
     /// Admit one accepted connection and spawn its handler task.
     /// A connection the admission limits reject is dropped silently.
-    fn spawn_client<S>(
-        &self,
-        client_tasks: &mut tokio::task::JoinSet<()>,
-        stream: S,
-        peer_ip: Option<IpAddr>,
-        trusted_local: bool,
-    ) where
+    fn spawn_client<S>(&self, client_tasks: &mut tokio::task::JoinSet<()>, stream: S)
+    where
         S: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static,
     {
-        let Some((permit, per_ip_guard)) = try_admit_admin_connection(
-            &self.conn_sem,
-            &self.reserve_sem,
-            &self.per_ip_counts,
-            peer_ip,
-        ) else {
+        let Some(permit) = try_admit_admin_connection(&self.conn_sem, &self.reserve_sem) else {
             drop(stream);
             return;
         };
         let manager = Arc::clone(&self.manager);
-        let auth_token = self.auth_token.clone();
         let start_time = self.start_time;
         client_tasks.spawn(async move {
             let _permit = permit;
-            let _per_ip_guard = per_ip_guard;
-            handle_client_connection(
-                stream,
-                peer_ip,
-                trusted_local,
-                manager,
-                auth_token.as_deref(),
-                start_time,
-            )
-            .await;
+            handle_client_connection(stream, manager, start_time).await;
         });
     }
 }
@@ -428,117 +342,34 @@ const ADMIN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `admin-http-parse:slowloris-connection-slot-exhaustion`). The outer
 /// 10 s timeout remains as the absolute bound for the whole request.
 const ADMIN_READ_CHUNK_TIMEOUT: Duration = Duration::from_secs(2);
-/// Maximum concurrent Admin connections from one peer IP: fairness so a
-/// single peer cannot take all `MAX_ADMIN_CONNS` (64) slots. 8 leaves
-/// room for the local operator and TUI polling from one address while
-/// still requiring at least 8 distinct IPs to exhaust the server.
-const MAX_ADMIN_CONNS_PER_IP: usize = 8;
-/// Global Admin slot budget (64): 56 general slots open to any peer,
-/// plus 8 reserved slots that only a peer IP's *first* live connection
-/// may take. The reserve keeps a legitimate request from a fresh IP
-/// servable while slow peers hold the general pool (audit run-3,
-/// `admin-slot-exhaustion`: 8 IPs x 8 trickling connections used to
-/// take all 64). A first connection tries the general pool first and
-/// falls back to the reserve only when it is full, so the reserve
+/// Global Admin slot budget (64): 56 general slots, plus 8 reserved
+/// slots a connection falls back to when the general pool is full, so
+/// a legitimate request stays servable while slow peers hold the
+/// general pool (audit run-3, `admin-slot-exhaustion`). The reserve
 /// stays free until it is actually needed.
 const MAX_ADMIN_CONNS: usize = 64;
 const ADMIN_RESERVED_CONNS: usize = 8;
 const MAX_ADMIN_CONNS_GENERAL: usize = MAX_ADMIN_CONNS - ADMIN_RESERVED_CONNS;
 
-/// RAII decrement of a peer IP's live Admin-connection count; dropped
-/// when its client task ends (including on abort during shutdown).
-struct PerIpConnGuard {
-    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    ip: IpAddr,
-}
-
-impl Drop for PerIpConnGuard {
-    fn drop(&mut self) {
-        let mut counts = self.counts.lock();
-        if let Some(count) = counts.get_mut(&self.ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                counts.remove(&self.ip);
-            }
-        }
-    }
-}
-
-/// Admit one Admin connection from `peer_ip` under the per-IP cap,
-/// returning the RAII guard that releases the slot when the client task
-/// ends, plus whether this is the peer's first live connection (its
-/// count was 0 before this admission — the caller may let such a
-/// connection fall back to the reserved global pool). `None` when the
-/// peer already holds `MAX_ADMIN_CONNS_PER_IP` slots (audit run-1,
-/// `admin-http-parse:slowloris-connection-slot-exhaustion`).
-fn try_admit_admin_ip(
-    counts: &Arc<Mutex<HashMap<IpAddr, usize>>>,
-    peer_ip: IpAddr,
-) -> Option<(PerIpConnGuard, bool)> {
-    let mut locked = counts.lock();
-    let slot = locked.entry(peer_ip).or_insert(0);
-    if *slot >= MAX_ADMIN_CONNS_PER_IP {
-        return None;
-    }
-    let is_first_conn = *slot == 0;
-    *slot += 1;
-    // Release the lock before building the guard: the count is already
-    // bumped, and the guard only carries the shared map for its Drop.
-    drop(locked);
-    Some((
-        PerIpConnGuard {
-            counts: Arc::clone(counts),
-            ip: peer_ip,
-        },
-        is_first_conn,
-    ))
-}
-
-/// Admit one Admin connection from `peer_ip`: per-IP cap first, then a
-/// global slot — the general pool, or the reserved pool when this is
-/// the peer's first live connection and the general pool is full.
-/// Returns the global permit and the per-IP guard, both held by the
-/// spawned client task; `None` (after logging which limit hit) when
-/// either limit is hit and the connection must be dropped.
-///
-/// `peer_ip` is `None` for Unix socket peers, which carry no IP: no
-/// per-IP accounting applies to them, and as the local operator they
-/// may use the reserved pool when the general pool is full.
+/// Admit one Admin connection: a global slot — the general pool, or
+/// the reserved pool when the general pool is full. Returns the global
+/// permit, held by the spawned client task; `None` (after logging
+/// which limit hit) when both pools are full and the connection must
+/// be dropped.
 fn try_admit_admin_connection(
     conn_sem: &Arc<tokio::sync::Semaphore>,
     reserve_sem: &Arc<tokio::sync::Semaphore>,
-    per_ip_counts: &Arc<Mutex<HashMap<IpAddr, usize>>>,
-    peer_ip: Option<IpAddr>,
-) -> Option<(tokio::sync::OwnedSemaphorePermit, Option<PerIpConnGuard>)> {
-    let (per_ip_guard, is_first_conn) = match peer_ip {
-        Some(ip) => {
-            let Some((guard, first)) = try_admit_admin_ip(per_ip_counts, ip) else {
-                tracing::warn!(
-                    "Admin server per-IP connection limit ({MAX_ADMIN_CONNS_PER_IP}) reached for {ip}; dropping connection"
-                );
-                return None;
-            };
-            (Some(guard), first)
-        }
-        None => (None, true),
-    };
-    let permit = if is_first_conn {
-        Arc::clone(conn_sem)
-            .try_acquire_owned()
-            .ok()
-            .or_else(|| Arc::clone(reserve_sem).try_acquire_owned().ok())
-    } else {
-        Arc::clone(conn_sem).try_acquire_owned().ok()
-    };
-    permit.map_or_else(
-        || {
-            tracing::warn!(
-                "Admin server connection limit ({MAX_ADMIN_CONNS}) reached; dropping connection"
-            );
-            None
-        },
-        |permit| Some((permit, per_ip_guard)),
-    )
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let permit = Arc::clone(conn_sem)
+        .try_acquire_owned()
+        .ok()
+        .or_else(|| Arc::clone(reserve_sem).try_acquire_owned().ok());
+    permit.or_else(|| {
+        tracing::warn!(
+            "Admin server connection limit ({MAX_ADMIN_CONNS}) reached; dropping connection"
+        );
+        None
+    })
 }
 
 /// Wait up to `drain_dur` for in-flight Admin client tasks to finish,
@@ -736,10 +567,7 @@ async fn read_admin_request_body<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
 async fn handle_client_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     mut stream: S,
-    peer_ip: Option<IpAddr>,
-    trusted_local: bool,
     manager: Arc<TunnelManager>,
-    auth_token: Option<&str>,
     start_time: Instant,
 ) {
     // Read headers until \r\n\r\n with overall read timeout (Slowloris protection)
@@ -762,36 +590,11 @@ async fn handle_client_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
     let uptime_secs = start_time.elapsed().as_secs();
 
-    let dynamic_token = manager.config_snapshot().admin.auth_token;
-
+    // Every connection arrives over the Unix socket (mode 0600,
+    // daemon's UID): the socket file itself is the authentication,
+    // so there is no token gate here.
     let response = match parse_http_request(&buf) {
-        Ok(req) => {
-            // A configured admin token gates every TCP peer, loopback
-            // included: loopback is not an identity, any local UID can
-            // connect to it (audit run-3, `loopback-no-token-any-local-
-            // user-admin`). When no token is configured at all the
-            // request stays unauthenticated, as before. First-party
-            // clients (`wpmulti top`, `status`, `disable`/`enable`)
-            // send the token from `WPMULTI_ADMIN_TOKEN` /
-            // `--auth-token` when one is configured. A peer that
-            // arrived over the Unix socket is trusted by the socket
-            // file itself (mode 0600, daemon's UID), so no token is
-            // required there.
-            let effective_auth_token = if trusted_local {
-                None
-            } else {
-                dynamic_token.as_deref().or(auth_token)
-            };
-            handle_admin_request_with_peer(
-                &req,
-                &manager,
-                effective_auth_token,
-                uptime_secs,
-                peer_ip,
-                trusted_local,
-            )
-            .await
-        }
+        Ok(req) => handle_admin_request(&req, &manager, uptime_secs).await,
         Err(e) => HttpResponse::bad_request(&e),
     };
 
