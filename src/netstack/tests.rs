@@ -2531,6 +2531,77 @@ async fn test_tun_source_nat_rewrites_and_restores() {
     endpoint.shutdown().await;
 }
 
+/// Audit run-2 (`C2-REVERSE-NAT`): the reverse-NAT lookup in
+/// `TunIpSend::send` matches on the 5-tuple alone and never compares
+/// the sender's `tunnel_id` with `FlowRoute::tunnel_id`, so tunnel-A's
+/// sender accepts a packet aimed at tunnel-B's NAT address and hands
+/// it to the TUN as B's reply. This records the current behaviour and
+/// passes today; when the fix lands it must invert to expect nothing
+/// on the TUN fd (the forged reply is dropped).
+#[tokio::test]
+async fn test_tun_reverse_nat_accepts_reply_from_other_tunnel() {
+    use gotatun::packet::PacketBufPool;
+    use std::io::{Read, Write};
+
+    let (endpoint, mut peer) = tun_test_endpoint();
+    endpoint.start_dispatcher().expect("dispatcher starts");
+    endpoint.set_strategy(crate::netstack::VpnRouteStrategy::RoundRobin);
+    let (mut send_a, mut recv_a) = endpoint.attach_tunnel(
+        "tunnel-a",
+        vec!["0.0.0.0/0".parse().unwrap()],
+        vec!["172.16.0.2/32".parse().unwrap()],
+    );
+    let (_send_b, mut recv_b) = endpoint.attach_tunnel(
+        "tunnel-b",
+        vec!["0.0.0.0/0".parse().unwrap()],
+        vec!["172.16.1.2/32".parse().unwrap()],
+    );
+    let mut pool = PacketBufPool::new(8);
+
+    // Round Robin: the first flow is pinned to tunnel-a, the second to
+    // tunnel-b. Both are source-NATed to their tunnel's Interface
+    // address, so both have a reverse-NAT index entry.
+    let packet_a = tun_test_ipv4_packet([10, 8, 0, 2], [1, 2, 3, 4], 6, 40000, 443);
+    peer.write_all(&packet_a).expect("tunnel-a flow to TUN fd");
+    let _ = tun_recv_one(&mut recv_a, &mut pool).await;
+    let packet_b = tun_test_ipv4_packet([10, 8, 0, 2], [1, 2, 3, 4], 6, 40001, 443);
+    peer.write_all(&packet_b).expect("tunnel-b flow to TUN fd");
+    let _ = tun_recv_one(&mut recv_b, &mut pool).await;
+
+    // tunnel-a's peer forges what looks like the server's reply to
+    // tunnel-b's flow: dst is tunnel-b's NAT address, the 5-tuple is
+    // tunnel-b's flow reversed.
+    let forged = tun_test_ipv4_packet([1, 2, 3, 4], [172, 16, 1, 2], 6, 443, 40001);
+    let mut raw = pool.get();
+    raw.buf_mut().resize(forged.len(), 0);
+    raw.buf_mut().copy_from_slice(&forged);
+    let forged_packet = raw.try_into_ip().expect("forged reply parses");
+    send_a
+        .send(forged_packet)
+        .await
+        .expect("tunnel-a sender writes to the TUN fd");
+
+    peer.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    let mut buf = vec![0u8; 64];
+    let n = peer
+        .read(&mut buf)
+        .expect("reply arrives on the TUN fd instead of being dropped");
+    let written = &buf[..n];
+    assert_eq!(
+        &written[12..16],
+        &[1, 2, 3, 4],
+        "the forged source survives, so the kernel sees a reply from the server"
+    );
+    assert_eq!(
+        &written[16..20],
+        &[10, 8, 0, 2],
+        "tunnel-b's NAT address is rewritten to the TUN address: delivered as B's reply"
+    );
+
+    endpoint.shutdown().await;
+}
+
 #[tokio::test]
 async fn test_tun_multi_tunnel_weighted() {
     use gotatun::packet::PacketBufPool;
@@ -3044,6 +3115,27 @@ impl crate::netstack::tun::DnsResolver for BlockingResolver {
     }
 }
 
+/// Stub DoH resolver that resolves instantly and fails closed,
+/// counting resolutions: gives the reaper test answer tasks that
+/// finish without writing into TUN or forwarding the query.
+struct CountedInstantResolver {
+    count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::netstack::tun::DnsResolver for CountedInstantResolver {
+    fn resolve(
+        &self,
+        _domain: String,
+        _qtype: QueryType,
+    ) -> crate::netstack::tun::DnsResolveFuture<'_> {
+        let count = std::sync::Arc::clone(&self.count);
+        Box::pin(async move {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::netstack::tun::DnsResolveOutcome::TlsFailed
+        })
+    }
+}
+
 impl crate::netstack::tun::DnsResolver for TlsFailingResolver {
     fn resolve(
         &self,
@@ -3279,6 +3371,52 @@ async fn test_tun_doh_answer_concurrency_bounded() {
         count.load(std::sync::atomic::Ordering::SeqCst),
         ANSWER_LIMIT,
         "no 33rd answer task may start while all permits are held"
+    );
+
+    endpoint.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_tun_dns_answer_tasks_are_reaped_while_dispatcher_runs() {
+    use std::io::Write;
+
+    // 32 is `MAX_CONCURRENT_DNS_ANSWERS` in tun.rs; keep in sync.
+    const ANSWER_LIMIT: usize = 32;
+    // Three full bounds of queries: without reaping, every finished
+    // task's entry stays in the JoinSet for the endpoint's lifetime.
+    const QUERIES: u16 = 3 * ANSWER_LIMIT as u16;
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (endpoint, mut peer) = tun_test_endpoint();
+    endpoint.start_dispatcher().expect("dispatcher starts");
+    endpoint.set_dns_resolver(Some(std::sync::Arc::new(CountedInstantResolver {
+        count: std::sync::Arc::clone(&count),
+    })));
+
+    // Each write waits until its answer task has resolved: the test
+    // TUN fd is a stream socket, so a burst of writes can coalesce
+    // into one read and lose packets.
+    for i in 0..QUERIES {
+        let query = build_query("example.com", QueryType::A, 0x5000 + i).unwrap();
+        let query_packet = tun_test_udp_packet([10, 0, 0, 2], [1, 1, 1, 1], 12345 + i, 53, &query);
+        peer.write_all(&query_packet)
+            .expect("write query to TUN fd");
+        let resolved = tokio::time::timeout(Duration::from_secs(2), async {
+            while count.load(std::sync::atomic::Ordering::SeqCst) < usize::from(i) + 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(resolved.is_ok(), "answer task {i} must resolve");
+    }
+
+    // Let the dispatcher's idle iterations reap the tail.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let retained = endpoint.retained_dns_answer_tasks();
+    assert!(
+        retained <= ANSWER_LIMIT,
+        "finished answer tasks must be reaped while the dispatcher runs, \
+         but {retained} of {QUERIES} are still retained"
     );
 
     endpoint.shutdown().await;

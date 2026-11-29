@@ -198,6 +198,13 @@ const DNS_PORT: u16 = 53;
 /// as plain DNS instead of spawning, so no lookup is black-holed.
 const MAX_CONCURRENT_DNS_ANSWERS: usize = 32;
 
+/// Most finished DNS answer tasks the dispatcher reaps per read-loop
+/// iteration. A `JoinSet` keeps every completed task's entry (and its
+/// allocation) until it is joined, so without a drain the set grows
+/// with every answered query for the endpoint's lifetime. A small
+/// bound keeps each reap a short, non-blocking pass over the set.
+const MAX_DNS_TASK_REAPS_PER_TICK: usize = 8;
+
 /// 5-tuple identifying one traffic flow: source/destination addresses,
 /// source/destination transport ports, and the IP protocol number.
 /// Non-TCP/UDP packets (ICMP, ...) carry ports `0`.
@@ -996,6 +1003,29 @@ impl TunEndpoint {
         true
     }
 
+    /// Reap up to [`MAX_DNS_TASK_REAPS_PER_TICK`] finished answer
+    /// tasks so their `JoinSet` entries and allocations are released
+    /// while the endpoint runs, not only at shutdown. Non-blocking:
+    /// `try_join_next` returns immediately, and the task mutex is held
+    /// for the drain alone — never across an await — so the packet
+    /// path never waits on an answer task.
+    fn reap_finished_dns_tasks(&self) {
+        let mut tasks = self.dns_answer_tasks.lock();
+        for _ in 0..MAX_DNS_TASK_REAPS_PER_TICK {
+            if tasks.try_join_next().is_none() {
+                break;
+            }
+        }
+    }
+
+    /// Number of DNS answer tasks still registered on the endpoint;
+    /// finished ones are reaped by the dispatcher, so this stays near
+    /// [`MAX_CONCURRENT_DNS_ANSWERS`] instead of growing with traffic.
+    #[cfg(test)]
+    pub(crate) fn retained_dns_answer_tasks(&self) -> usize {
+        self.dns_answer_tasks.lock().len()
+    }
+
     /// Answer one intercepted DNS query: resolve via the installed
     /// resolver, write the synthesized response into TUN, or forward
     /// the original query through the tunnel when resolution fails.
@@ -1697,6 +1727,10 @@ async fn run_dispatcher(endpoint: Arc<TunEndpoint>, mut reader: tokio::fs::File)
     let mut buf = vec![0u8; MAX_TUN_PACKET_LEN];
     let pool = PacketBufPool::new(DISPATCHER_PACKET_POOL_CAPACITY);
     loop {
+        // Reap finished answer tasks once per iteration: a JoinSet
+        // otherwise retains every completed task until shutdown. The
+        // drain is non-blocking, so the packet path is unaffected.
+        endpoint.reap_finished_dns_tasks();
         match reader.read(&mut buf).await {
             Ok(0) => {
                 tracing::debug!("TunEndpoint dispatcher: TUN fd closed (EOF)");
