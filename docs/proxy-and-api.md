@@ -40,7 +40,21 @@ Pass the target in the proxy username (for SOCKS5 RFC 1929 auth or HTTP `Proxy-A
 - `auto` / `round-robin`: Cycles sequentially across healthy/pool tunnels.
 - `random`: Picks a random tunnel from the pool.
 - `least-conn`: Picks the tunnel with the fewest active connections.
-- **No username (anonymous)**: Allowed when `allow_anonymous = true` (or `auth_mode = "none"`), using the listener's `default_strategy`.
+- **No username (anonymous)**: Allowed when `allow_anonymous = true`, using the listener's `default_strategy`.
+
+**Behaviour change (audit run-2).** `auth_mode = "none"` verifies no password, so it can only serve anonymous clients. `auth_mode = "none"` together with `allow_anonymous = false` is now **rejected when the config is loaded** (the daemon refuses to start and names the listener). Before this change that combination admitted any client that sent a fabricated username/password pair, because there was nothing to check it against. Since `auth_mode` defaults to `"none"` and `allow_anonymous` defaults to `false`, a `[[shared_listener]]` stanza that sets neither key is now a load error: add `allow_anonymous = true` for an open listener, or set `auth_mode = "global"` / `"per_tunnel"` with a password.
+
+#### Failed-attempt limiting
+
+Five failed credentials from one source IP within 300 s block that IP for
+60 s (SOCKS5/HTTP only; the Admin API has no credential to guess). The
+counter is keyed on the **source IP alone**, so clients that share a NAT
+or a reverse-proxy source address share one budget: a hostile neighbour
+behind the same address can spend it and briefly lock out legitimate
+clients. A correct credential clears the record as soon as the
+authoritative check passes. If many clients share one public address,
+raise `MAX_FAILED_AUTH_ATTEMPTS`, put the listener behind a proxy that
+preserves per-client addresses, or keep the listener on loopback.
 
 #### Passwords: what is actually checked
 
@@ -161,7 +175,7 @@ enabled = true
 | Method | Path | Description |
 | :--- | :--- | :--- |
 | `GET` | `/health` | Healthcheck (`status`, `version`, `uptime_secs`). The Admin API is Unix-socket only, so only the daemon's UID can reach it — it is not an open backdoor for probers or load balancers. |
-| `GET` | `/status` | Global summary (`total_tunnels`, `active_tunnels`, `suspended_tunnels`, `dormant_tunnels`, `disabled_tunnels`, `healthy_tunnels`, `unknown_tunnels`, `half_open_tunnels`, `unhealthy_tunnels`, `rx_bytes`, `tx_bytes`, `listeners`). A tunnel counts as `healthy` only after its first successful handshake or probe; before that it is `unknown`. Granting a UDP relay (`UDP ASSOCIATE`) does not count: binding a virtual socket proves nothing about the handshake, so it neither promotes the tunnel nor resets its failure count. |
+| `GET` | `/status` | Global summary (`total_tunnels`, `active_tunnels`, `suspended_tunnels`, `dormant_tunnels`, `disabled_tunnels`, `healthy_tunnels`, `unknown_tunnels`, `half_open_tunnels`, `unhealthy_tunnels`, `rx_bytes`, `tx_bytes`, `listeners`, `listeners_running`). A tunnel counts as `healthy` only after its first successful handshake or probe; before that it is `unknown`. Granting a UDP relay (`UDP ASSOCIATE`) does not count: binding a virtual socket proves nothing about the handshake, so it neither promotes the tunnel nor resets its failure count. |
 | `GET` | `/tunnels` | List all tunnels. Supports `?q=<filter>` and `?state=active\|suspended\|dormant` (also `activating`; matching is case-insensitive, so `?state=Active` works — a value that matches no state is rejected with HTTP 400 instead of silently returning an empty list). All timestamps in the API (`last_handshake`, `last_active_at`, …) are Unix epoch seconds; a value of `null` means it never happened. |
 | `GET` | `/tunnels/<id>` | Detailed summary for a single tunnel. |
 | `POST` | `/tunnels/<id>/activate` | Manually wake/resume a tunnel. |

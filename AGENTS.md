@@ -11,6 +11,17 @@ cargo nextest run --locked --lib --bins --tests --no-fail-fast
 ```
 Never report checks as passing unless you ran them after your final edit and observed 0 errors, 0 warnings, and 0 test failures.
 
+Lightweight profile (low-resource machines: ≤4 vCPU, or when the full suite would take very long):
+- Use this only when the operator asks for it, or when the change is small and purely local; say which checks you ran and which you skipped.
+- Scope the checks to what the change touches:
+  ```bash
+  cargo fmt --check
+  cargo clippy --locked -p <touched-crate> --all-targets -- -D warnings
+  cargo nextest run --locked -p <touched-crate> <test-name-filter>
+  ```
+- `cargo fmt --check` is always cheap and always runs. Clippy and tests may be narrowed to the touched crate and the affected test names.
+- Skipping the full suite is a reported gap, not a pass: state explicitly that `--all-targets` clippy and the workspace-wide nextest run were not executed.
+
 Test runner notes:
 - Tests run with `cargo-nextest` (install the prebuilt binary from https://get.nexte.st or `cargo install cargo-nextest --locked`), not `cargo test`. Nextest runs each test in its own process and is fail-fast by default, so verification uses `--no-fail-fast` to report every failure like `cargo test` does.
 - Bench targets (`benches/performance.rs`) use a custom harness that prints its own banner instead of a test list, so nextest cannot list them: keep them out with `--lib --bins --tests` and run benchmarks with `cargo bench`.

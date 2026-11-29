@@ -3295,7 +3295,7 @@ dependencies = [
 
 [[package]]
 name = "wpmulti-uniffi"
-version = "0.1.0"
+version = "0.2.16-beta"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",

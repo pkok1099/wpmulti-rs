@@ -79,16 +79,15 @@ async fn engine_attach_tun_rejects_bad_fd() {
 
 #[tokio::test]
 async fn engine_attach_tun_accepts_real_fd() {
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::io::IntoRawFd;
     use std::os::unix::net::UnixStream;
 
     // A socketpair stands in for the Android TUN fd: the endpoint only
     // reads/writes raw bytes, so any byte-stream fd works for the test.
-    // `forget` transfers ownership of the fd to the engine, mirroring
+    // `into_raw_fd` transfers ownership of the fd to the engine, mirroring
     // the VpnService handover (no double close).
     let (tun_side, _other_side) = UnixStream::pair().expect("socketpair");
-    let fd = tun_side.as_raw_fd();
-    std::mem::forget(tun_side);
+    let fd = tun_side.into_raw_fd();
 
     let engine = Engine::new(String::new(), vec![]).expect("engine should build");
     engine
@@ -163,7 +162,7 @@ async fn engine_attach_tun_migrates_active_tunnel_to_vpn() {
     // a tunnel activated before attach_tun must migrate to VPN mode
     // on attach, and the attach is refused up front when no socket
     // protector is installed yet.
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::io::IntoRawFd;
     use std::os::unix::net::UnixStream;
 
     #[derive(Debug)]
@@ -182,8 +181,7 @@ async fn engine_attach_tun_migrates_active_tunnel_to_vpn() {
         .expect("proxy activation must succeed");
 
     let (tun_side, _other_side) = UnixStream::pair().expect("socketpair");
-    let fd = tun_side.as_raw_fd();
-    std::mem::forget(tun_side);
+    let fd = tun_side.into_raw_fd();
     let err = engine
         .attach_tun(fd, 1500)
         .await
@@ -195,8 +193,7 @@ async fn engine_attach_tun_migrates_active_tunnel_to_vpn() {
 
     engine.set_socket_protector(Box::new(AcceptProtector));
     let (tun_side, _other_side) = UnixStream::pair().expect("socketpair");
-    let fd = tun_side.as_raw_fd();
-    std::mem::forget(tun_side);
+    let fd = tun_side.into_raw_fd();
     engine
         .attach_tun(fd, 1500)
         .await

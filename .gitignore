@@ -6,3 +6,6 @@
 /wpmulti.toml
 .env
 .DS_Store
+
+# Installed third-party agent skill (local only)
+.opencode/skills/security-audit/

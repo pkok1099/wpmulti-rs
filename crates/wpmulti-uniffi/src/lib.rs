@@ -27,6 +27,15 @@ use wpmulti::{
 
 uniffi::setup_scaffolding!();
 
+/// Whether a DoH client can reach its resolver from this build.
+///
+/// A VPN-mode tunnel owns no userspace netstack, so
+/// [`ProxyTunnelTarget::tcp_connect`] always returns `no_netstack_error()`
+/// and the DoH client can never complete a TLS handshake. Flip this to
+/// `true` together with a netstack-backed TCP path for DoH, not before
+/// (audit run-2, `uniffi:doh-unusable-in-vpn-mode`).
+const DOH_SUPPORTED_IN_VPN_MODE: bool = false;
+
 /// Maximum tunnels the phone engine is allowed to keep active at once.
 const MAX_ACTIVE_TUNNELS_PHONE: usize = 8;
 
@@ -649,14 +658,29 @@ impl Engine {
         }
     }
 
-    /// Turn DNS-over-HTTPS on or off. When on, A/AAAA queries from
-    /// the phone are answered over TLS (Cloudflare) through the first
-    /// usable tunnel instead of plain UDP; anything DoH transiently
-    /// cannot answer falls back to plain DNS. A TLS failure fails
-    /// closed: the query is dropped, never downgraded to plaintext.
-    /// May be called before `attach_tun`; the client is installed on
-    /// the endpoint at attach time.
+    /// Turn DNS-over-HTTPS on or off.
+    ///
+    /// **DoH is not supported on Android and this call never enables it.**
+    /// The DoH client reaches its resolver through
+    /// [`ProxyTunnelTarget::tcp_connect`], and a VPN-mode tunnel has no
+    /// userspace netstack, so every connect returns
+    /// `no_netstack_error()`. Before this was made explicit, enabling DoH
+    /// therefore installed a resolver whose every query failed and then
+    /// fell through to plain DNS inside the tunnel — the exact leak the
+    /// caller enabled DoH to prevent, with no error surfaced (audit run-2,
+    /// `uniffi:doh-unusable-in-vpn-mode`).
+    ///
+    /// The call is kept, and keeps its signature, so existing Kotlin
+    /// bindings keep loading; it logs a warning and stays disabled until a
+    /// netstack-backed TCP path exists for DoH.
     pub fn set_doh_enabled(&self, enabled: bool) {
+        if enabled && !DOH_SUPPORTED_IN_VPN_MODE {
+            tracing::warn!(
+                "set_doh_enabled(true) ignored: DNS-over-HTTPS has no usable transport in VPN mode, \
+                 so queries would fall back to plain DNS inside the tunnel"
+            );
+        }
+        let enabled = enabled && DOH_SUPPORTED_IN_VPN_MODE;
         self.doh_enabled.store(enabled, Ordering::SeqCst);
         if enabled {
             match DohClient::new(Arc::new(ManagerTcpConnector {
@@ -1067,6 +1091,28 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DoH has no usable transport in VPN mode, so requesting it must
+    /// leave the client disabled instead of installing a resolver whose
+    /// every query fails and then falls through to plain DNS inside the
+    /// tunnel (audit run-2, `uniffi:doh-unusable-in-vpn-mode`).
+    #[test]
+    fn set_doh_enabled_refuses_to_enable_unsupported_doh() {
+        let engine = Engine::new(String::new(), Vec::new()).expect("engine");
+        engine.set_doh_enabled(true);
+        assert!(
+            !engine.doh_enabled.load(Ordering::SeqCst),
+            "DoH must stay disabled while the flag says it is unsupported"
+        );
+        assert!(
+            engine
+                .doh_client
+                .lock()
+                .map(|slot| slot.is_none())
+                .unwrap_or(true),
+            "no DoH client may be installed while unsupported"
+        );
+    }
 
     /// With no tunnels at all the DoH connector reports NotFound
     /// instead of picking a (nonexistent) first tunnel.
