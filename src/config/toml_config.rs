@@ -844,6 +844,21 @@ impl MainConfig {
                 listener.name
             )));
         }
+        // Finding (audit run-2, `proxy.auth.auth-mode-none-allow-anonymous-false-fail-open`):
+        // `auth_mode = "none"` verifies no password, so `allow_anonymous = false`
+        // cannot be honoured — there is nothing to check a presented credential
+        // against, and any fabricated pair used to be admitted. The knob can only
+        // mean "this listener serves nobody", which is never what an operator
+        // wants and cannot be expressed usefully, so it fails at load instead of
+        // starting a listener that silently refuses every client.
+        if listener.auth_mode == AuthMode::None && !listener.allow_anonymous {
+            return Err(ConfigError::Validation(format!(
+                "shared_listener '{}' sets auth_mode = 'none' with allow_anonymous = false, which admits nobody: \
+                 set allow_anonymous = true for an open listener, or set auth_mode = 'global' or 'per_tunnel' with a password",
+                listener.name
+            )));
+        }
+
         if listener.auth_mode == AuthMode::Global {
             match &listener.global_password {
                 Some(pwd) if !pwd.is_empty() => {}
