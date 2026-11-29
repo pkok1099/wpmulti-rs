@@ -835,6 +835,34 @@ fn parse_dns_query(payload: &[u8]) -> Option<DnsQuery> {
     })
 }
 
+/// Local address -> packet channel, shared with every [`TunIpSend`].
+type LocalSinks = Arc<Mutex<HashMap<IpAddr, mpsc::Sender<Vec<u8>>>>>;
+
+/// Registration of a local (userspace) address on a [`TunEndpoint`].
+///
+/// Inbound packets addressed to a registered address are delivered to
+/// the registration's channel instead of the TUN fd. Dropping the
+/// registration unregisters the address, so a dropped local stack
+/// leaves no dangling delivery target behind.
+pub struct LocalSink {
+    addr: IpAddr,
+    sinks: LocalSinks,
+}
+
+impl std::fmt::Debug for LocalSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalSink")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for LocalSink {
+    fn drop(&mut self) {
+        self.sinks.lock().remove(&self.addr);
+    }
+}
+
 /// The Android TUN endpoint: one shared fd, one dispatcher task, and
 /// the per-tunnel fan-out tables.
 ///
@@ -870,6 +898,9 @@ pub struct TunEndpoint {
     weights: Mutex<HashMap<String, u32>>,
     dns_snoop: Arc<Mutex<DnsSnoop>>,
     dns_resolver: Mutex<Option<Arc<dyn DnsResolver>>>,
+    /// Addresses served by a userspace stack (DoH's outbound TCP)
+    /// instead of the TUN fd. Shared with every [`TunIpSend`].
+    local_sinks: LocalSinks,
 }
 
 impl std::fmt::Debug for TunEndpoint {
@@ -917,6 +948,7 @@ impl TunEndpoint {
             weights: Mutex::new(HashMap::new()),
             dns_snoop: Arc::new(Mutex::new(DnsSnoop::default())),
             dns_resolver: Mutex::new(None),
+            local_sinks: Arc::new(Mutex::new(HashMap::new())),
         }))
     }
 
@@ -959,6 +991,51 @@ impl TunEndpoint {
     /// `None` clears it and every query forwards through the tunnel.
     pub fn set_dns_resolver(&self, resolver: Option<Arc<dyn DnsResolver>>) {
         *self.dns_resolver.lock() = resolver;
+    }
+
+    /// True when a local DNS resolver (DoH) is installed.
+    pub fn has_dns_resolver(&self) -> bool {
+        self.dns_resolver.lock().is_some()
+    }
+
+    /// Register `addr` as a local address served by a userspace stack.
+    /// Inbound packets addressed to it (after reverse NAT) are handed
+    /// to the returned channel instead of written into the TUN fd.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AlreadyExists` when `addr` is already registered.
+    pub fn register_local_sink(
+        &self,
+        addr: IpAddr,
+    ) -> io::Result<(LocalSink, mpsc::Receiver<Vec<u8>>)> {
+        // Same bound as a tunnel channel: a full sink drops the packet
+        // and lets TCP retransmit rather than stalling the reader.
+        let (sender, receiver) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
+        let mut sinks = self.local_sinks.lock();
+        if sinks.contains_key(&addr) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("local sink already registered for {addr}"),
+            ));
+        }
+        sinks.insert(addr, sender);
+        drop(sinks);
+        Ok((
+            LocalSink {
+                addr,
+                sinks: Arc::clone(&self.local_sinks),
+            },
+            receiver,
+        ))
+    }
+
+    /// Route a packet produced by a local userspace stack through the
+    /// same path as a packet read from the TUN fd: flow pin, per-tunnel
+    /// source NAT, and the tunnel's packet channel. No TUN read or DNS
+    /// interception happens here.
+    pub(crate) fn inject_local_packet(&self, bytes: &[u8], pool: &PacketBufPool) {
+        self.dispatch_packet(bytes, pool);
     }
 
     /// Take a DNS query for local answering when a resolver is
@@ -1188,6 +1265,7 @@ impl TunEndpoint {
                 bytes,
                 flows: Arc::clone(&self.flows),
                 dns_snoop: Arc::clone(&self.dns_snoop),
+                local_sinks: Arc::clone(&self.local_sinks),
                 tunnel_id: id.to_string(),
             },
             TunIpRecv {
@@ -1268,6 +1346,9 @@ impl TunEndpoint {
         }
         self.dns_answer_tasks.lock().abort_all();
         *self.dns_resolver.lock() = None;
+        // Drop every sink sender so a local stack's receive pump ends
+        // instead of waiting forever on a channel nothing can feed.
+        self.local_sinks.lock().clear();
         let mut tables = self.tables.lock();
         tables.routes.clear();
         tables.channels.clear();
@@ -1774,6 +1855,7 @@ pub struct TunIpSend {
     bytes: Arc<TunByteCounts>,
     flows: Arc<Mutex<FlowTable>>,
     dns_snoop: Arc<Mutex<DnsSnoop>>,
+    local_sinks: LocalSinks,
     /// Id of the tunnel this sender belongs to, recorded on learned
     /// DNS answers for routing attribution.
     tunnel_id: String,
@@ -1801,6 +1883,7 @@ impl IpSend for TunIpSend {
         // Interface address belongs to the flow whose original source
         // was the TUN address; restore it before the kernel sees it.
         let mut owned;
+        let mut local_target = None;
         let bytes = if let Some(key) = parse_flow_key(bytes) {
             let reverse = FlowKey {
                 src: key.dst,
@@ -1814,13 +1897,31 @@ impl IpSend for TunIpSend {
                 Some(route) if route.needs_reverse_nat(key.dst) => {
                     owned = bytes.to_vec();
                     rewrite_destination(&mut owned, route.orig_src);
+                    local_target = Some(route.orig_src);
                     &owned
                 }
-                _ => bytes,
+                _ => {
+                    local_target = Some(key.dst);
+                    bytes
+                }
             }
         } else {
             bytes
         };
+        // A packet for a userspace stack's address never reaches the
+        // phone's kernel. Clone the sender out of the lock first: the
+        // lock is never held across the send (or an await).
+        if let Some(dst) = local_target {
+            let sink = self.local_sinks.lock().get(&dst).cloned();
+            if let Some(sender) = sink {
+                if sender.try_send(bytes.to_vec()).is_err() {
+                    tracing::debug!(
+                        "TunEndpoint: local sink for {dst} full or closed; dropping packet"
+                    );
+                }
+                return Ok(());
+            }
+        }
         let mut writer = self.writer.lock().await;
         let result = async {
             writer.write_all(bytes).await?;

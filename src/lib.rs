@@ -54,11 +54,11 @@ pub use core::{
 pub use netstack::{
     BridgeIpRecv, BridgeIpSend, DEFAULT_CHANNEL_CAPACITY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MTU,
     DnsError, DnsLruCache, FLOW_IDLE_TIMEOUT, FlowKey, FlowRoute, FlowTable, InTunnelDnsResolver,
-    MAX_DRAIN_BATCH_SIZE, QueryType, StackInner, TCP_RX_BUF_SIZE, TCP_TX_BUF_SIZE, TunEndpoint,
-    TunIpRecv, TunIpSend, TunRoute, TunnelUsable, UDP_PACKET_QUEUE_CAPACITY, UDP_PAYLOAD_BUF_SIZE,
-    VirtualNetworkStack, VirtualTcpStream, VirtualTunBridge, VirtualUdpSocket, VpnRouteStrategy,
-    build_query, longest_prefix_route, parse_flow_key, parse_response, to_smoltcp_endpoint,
-    to_std_socket_addr,
+    LocalTcpStack, MAX_DRAIN_BATCH_SIZE, QueryType, StackInner, TCP_RX_BUF_SIZE, TCP_TX_BUF_SIZE,
+    TunEndpoint, TunIpRecv, TunIpSend, TunRoute, TunnelUsable, UDP_PACKET_QUEUE_CAPACITY,
+    UDP_PAYLOAD_BUF_SIZE, VirtualNetworkStack, VirtualTcpStream, VirtualTunBridge,
+    VirtualUdpSocket, VpnRouteStrategy, build_query, longest_prefix_route, parse_flow_key,
+    parse_response, to_smoltcp_endpoint, to_std_socket_addr,
 };
 pub use proxy::{
     ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, AsyncReadWrite, CMD_BIND, CMD_CONNECT, CMD_UDP_ASSOCIATE,

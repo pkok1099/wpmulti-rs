@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use wpmulti::netstack::{DohClient, DohTcpConnector};
+use wpmulti::netstack::{DohClient, DohTcpConnector, LocalTcpStack};
 use wpmulti::proxy::router::{DynStream, ProxyTunnelTarget};
 use wpmulti::{
     CoreError, DnsPreference as CoreDnsPreference, DnsStrategy as CoreDnsStrategy,
@@ -26,15 +26,6 @@ use wpmulti::{
 };
 
 uniffi::setup_scaffolding!();
-
-/// Whether a DoH client can reach its resolver from this build.
-///
-/// A VPN-mode tunnel owns no userspace netstack, so
-/// [`ProxyTunnelTarget::tcp_connect`] always returns `no_netstack_error()`
-/// and the DoH client can never complete a TLS handshake. Flip this to
-/// `true` together with a netstack-backed TCP path for DoH, not before
-/// (audit run-2, `uniffi:doh-unusable-in-vpn-mode`).
-const DOH_SUPPORTED_IN_VPN_MODE: bool = false;
 
 /// Maximum tunnels the phone engine is allowed to keep active at once.
 const MAX_ACTIVE_TUNNELS_PHONE: usize = 8;
@@ -552,6 +543,51 @@ impl DohTcpConnector for ManagerTcpConnector {
     }
 }
 
+/// Opens TCP for DoH through the attached TUN endpoint's data plane.
+///
+/// VPN-mode tunnels own no per-tunnel netstack, so the connection is
+/// carried by a [`LocalTcpStack`] attached to the shared endpoint: its
+/// packets are routed by the endpoint (route resolver + usable checker)
+/// and its replies are delivered back through a local sink. The stack
+/// is attached on the first query, inside the tokio runtime that runs
+/// the resolver, and reused for the client's lifetime.
+struct EndpointDohConnector {
+    endpoint: Arc<TunEndpoint>,
+    stack: Arc<tokio::sync::Mutex<Option<Arc<LocalTcpStack>>>>,
+}
+
+impl EndpointDohConnector {
+    fn new(endpoint: Arc<TunEndpoint>) -> Self {
+        Self {
+            endpoint,
+            stack: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+}
+
+impl DohTcpConnector for EndpointDohConnector {
+    fn connect(
+        &self,
+        dst: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = io::Result<DynStream>> + Send>> {
+        let endpoint = Arc::clone(&self.endpoint);
+        let slot = Arc::clone(&self.stack);
+        Box::pin(async move {
+            let stack = {
+                let mut guard = slot.lock().await;
+                if let Some(stack) = guard.as_ref() {
+                    Arc::clone(stack)
+                } else {
+                    let stack = Arc::new(LocalTcpStack::attach(endpoint)?);
+                    *guard = Some(Arc::clone(&stack));
+                    stack
+                }
+            };
+            stack.tcp_connect(dst).await
+        })
+    }
+}
+
 #[uniffi::export]
 impl Engine {
     /// Build an engine from TOML text and WireGuard `.conf` texts.
@@ -660,46 +696,18 @@ impl Engine {
 
     /// Turn DNS-over-HTTPS on or off.
     ///
-    /// **DoH is not supported on Android and this call never enables it.**
-    /// The DoH client reaches its resolver through
-    /// [`ProxyTunnelTarget::tcp_connect`], and a VPN-mode tunnel has no
-    /// userspace netstack, so every connect returns
-    /// `no_netstack_error()`. Before this was made explicit, enabling DoH
-    /// therefore installed a resolver whose every query failed and then
-    /// fell through to plain DNS inside the tunnel — the exact leak the
-    /// caller enabled DoH to prevent, with no error surfaced (audit run-2,
+    /// With a TUN attached, the DoH client reaches its resolver through
+    /// the VPN data plane: a [`LocalTcpStack`] attached to the shared
+    /// [`TunEndpoint`] carries the TLS connection, routed through a
+    /// tunnel by the endpoint's route resolver and usable checker, with
+    /// per-tunnel source NAT bringing the replies back. Without a TUN
+    /// (proxy mode), the client uses the first usable tunnel's own
+    /// netstack, as before. A TLS failure still fails closed: the query
+    /// is dropped instead of being downgraded to plain DNS (audit run-2,
     /// `uniffi:doh-unusable-in-vpn-mode`).
-    ///
-    /// The call is kept, and keeps its signature, so existing Kotlin
-    /// bindings keep loading; it logs a warning and stays disabled until a
-    /// netstack-backed TCP path exists for DoH.
     pub fn set_doh_enabled(&self, enabled: bool) {
-        if enabled && !DOH_SUPPORTED_IN_VPN_MODE {
-            tracing::warn!(
-                "set_doh_enabled(true) ignored: DNS-over-HTTPS has no usable transport in VPN mode, \
-                 so queries would fall back to plain DNS inside the tunnel"
-            );
-        }
-        let enabled = enabled && DOH_SUPPORTED_IN_VPN_MODE;
         self.doh_enabled.store(enabled, Ordering::SeqCst);
-        if enabled {
-            match DohClient::new(Arc::new(ManagerTcpConnector {
-                manager: Arc::downgrade(&self.manager),
-            })) {
-                Ok(client) => {
-                    let client = Arc::new(client);
-                    if let Ok(mut slot) = self.doh_client.lock() {
-                        *slot = Some(Arc::clone(&client));
-                    }
-                    if let Ok(guard) = self.tun_endpoint.try_lock()
-                        && let Some(endpoint) = guard.as_ref()
-                    {
-                        endpoint.set_dns_resolver(Some(client));
-                    }
-                }
-                Err(e) => tracing::warn!("DoH client failed to start: {e}"),
-            }
-        } else {
+        if !enabled {
             if let Ok(mut slot) = self.doh_client.lock() {
                 *slot = None;
             }
@@ -708,6 +716,21 @@ impl Engine {
             {
                 endpoint.set_dns_resolver(None);
             }
+            return;
+        }
+        let endpoint = self
+            .tun_endpoint
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone));
+        if let Some(endpoint) = endpoint {
+            let connector = Arc::new(EndpointDohConnector::new(Arc::clone(&endpoint)));
+            self.install_doh_client(connector, Some(&endpoint));
+        } else {
+            let connector = Arc::new(ManagerTcpConnector {
+                manager: Arc::downgrade(&self.manager),
+            });
+            self.install_doh_client(connector, None);
         }
     }
 
@@ -881,12 +904,12 @@ impl Engine {
                     endpoint.set_domain_rule(suffix, tunnel_id);
                 }
             }
-            if self.doh_enabled.load(Ordering::SeqCst)
-                && let Ok(slot) = self.doh_client.lock()
-                && let Some(client) = slot.as_ref()
-            {
-                let owned = Arc::clone(client);
-                endpoint.set_dns_resolver(Some(owned));
+            if self.doh_enabled.load(Ordering::SeqCst) {
+                // Rebuild over this endpoint: a client built before the
+                // attach is wired to the proxy-mode manager connector,
+                // which cannot reach a tunnel now that VPN mode is on.
+                let connector = Arc::new(EndpointDohConnector::new(Arc::clone(&endpoint)));
+                self.install_doh_client(connector, Some(&endpoint));
             }
             endpoint.set_usable_checker(Some(Arc::new(ManagerUsableChecker {
                 manager: Arc::downgrade(&self.manager),
@@ -1048,6 +1071,27 @@ impl Engine {
 // `#[uniffi::export]` impls, so its methods are never offered to
 // Kotlin and may use non-FFI types such as `Arc<TunEndpoint>`.
 impl Engine {
+    /// Build a DoH client over `connector`, store it, and install it as
+    /// `endpoint`'s DNS resolver when one is given.
+    fn install_doh_client(
+        &self,
+        connector: Arc<dyn DohTcpConnector>,
+        endpoint: Option<&Arc<TunEndpoint>>,
+    ) {
+        match DohClient::new(connector) {
+            Ok(client) => {
+                let client = Arc::new(client);
+                if let Ok(mut slot) = self.doh_client.lock() {
+                    *slot = Some(Arc::clone(&client));
+                }
+                if let Some(endpoint) = endpoint {
+                    endpoint.set_dns_resolver(Some(client));
+                }
+            }
+            Err(e) => tracing::warn!("DoH client failed to start: {e}"),
+        }
+    }
+
     /// Undo a half-installed [`Engine::attach_tun`]: shut the endpoint
     /// down, leave VPN mode, and clear the attached slot so a later
     /// attach can retry.
@@ -1092,25 +1136,73 @@ impl Drop for Engine {
 mod tests {
     use super::*;
 
-    /// DoH has no usable transport in VPN mode, so requesting it must
-    /// leave the client disabled instead of installing a resolver whose
-    /// every query fails and then falls through to plain DNS inside the
-    /// tunnel (audit run-2, `uniffi:doh-unusable-in-vpn-mode`).
-    #[test]
-    fn set_doh_enabled_refuses_to_enable_unsupported_doh() {
+    /// Attach the socketpair fd standing in for Android's TUN fd.
+    async fn attach_test_tun(engine: &Engine) {
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (tun_side, _other_side) = UnixStream::pair().expect("socketpair");
+        let fd = tun_side.as_raw_fd();
+        std::mem::forget(tun_side);
+        engine
+            .attach_tun(fd, 1500)
+            .await
+            .expect("attach must succeed");
+    }
+
+    /// DoH enabled with a TUN attached must install a client whose
+    /// transport is the TUN endpoint's local TCP stack, and register it
+    /// as the endpoint's resolver. This replaces the old
+    /// "DoH is unsupported in VPN mode" refusal now that the transport
+    /// exists (audit run-2, `uniffi:doh-unusable-in-vpn-mode`).
+    #[tokio::test]
+    async fn set_doh_enabled_with_attached_tun_installs_client_and_resolver() {
+        let engine = Engine::new(String::new(), Vec::new()).expect("engine");
+        attach_test_tun(&engine).await;
+
+        engine.set_doh_enabled(true);
+
+        assert!(
+            engine.doh_enabled.load(Ordering::SeqCst),
+            "DoH must stay enabled now that a transport exists"
+        );
+        assert!(
+            engine.doh_client.lock().is_ok_and(|slot| slot.is_some()),
+            "a DoH client must be installed"
+        );
+        let endpoint = engine.manager.tun_endpoint().expect("endpoint attached");
+        assert!(
+            endpoint.has_dns_resolver(),
+            "the endpoint must resolve DNS through the installed DoH client"
+        );
+    }
+
+    /// Enabling DoH before `attach_tun` keeps working: the pre-attach
+    /// client is replaced by one over the new endpoint's local stack
+    /// and installed as its resolver at attach time.
+    #[tokio::test]
+    async fn doh_enabled_before_attach_installs_resolver_on_attach() {
         let engine = Engine::new(String::new(), Vec::new()).expect("engine");
         engine.set_doh_enabled(true);
         assert!(
-            !engine.doh_enabled.load(Ordering::SeqCst),
-            "DoH must stay disabled while the flag says it is unsupported"
+            engine.doh_enabled.load(Ordering::SeqCst),
+            "DoH flag set before attach"
         );
         assert!(
-            engine
-                .doh_client
-                .lock()
-                .map(|slot| slot.is_none())
-                .unwrap_or(true),
-            "no DoH client may be installed while unsupported"
+            engine.doh_client.lock().is_ok_and(|slot| slot.is_some()),
+            "proxy-mode client built before attach"
+        );
+
+        attach_test_tun(&engine).await;
+
+        assert!(
+            engine.doh_client.lock().is_ok_and(|slot| slot.is_some()),
+            "a client must still be installed after attach"
+        );
+        let endpoint = engine.manager.tun_endpoint().expect("endpoint attached");
+        assert!(
+            endpoint.has_dns_resolver(),
+            "the attached endpoint must have the DoH resolver installed"
         );
     }
 

@@ -3,6 +3,7 @@
 pub mod bridge;
 pub mod dns;
 pub mod doh;
+pub mod local;
 #[cfg(test)]
 mod loopback_guard_tests;
 pub mod stack;
@@ -20,6 +21,7 @@ pub use dns::{
     parse_response,
 };
 pub use doh::{DohClient, DohError, DohTcpConnector};
+pub use local::LocalTcpStack;
 pub use stack::{
     DEFAULT_CONNECT_TIMEOUT, StackDnsConfig, StackInner, TCP_RX_BUF_SIZE, TCP_TX_BUF_SIZE,
     UDP_PACKET_QUEUE_CAPACITY, UDP_PAYLOAD_BUF_SIZE, VirtualNetworkStack,

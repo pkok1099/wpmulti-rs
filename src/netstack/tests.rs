@@ -1,7 +1,7 @@
 //! Milestone 2 comprehensive unit test suite for virtual networking stack.
 
 use etherparse::PacketBuilder;
-use gotatun::tun::IpSend;
+use gotatun::tun::{IpRecv, IpSend};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1398,11 +1398,10 @@ struct TcpReplySpec<'a> {
     payload: &'a [u8],
 }
 
-async fn recv_ipv4_tcp(
-    ip_recv: &mut BridgeIpRecv,
+async fn recv_ipv4_tcp<R: IpRecv>(
+    ip_recv: &mut R,
     pool: &mut gotatun::packet::PacketBufPool<4096>,
 ) -> CapturedIpv4Tcp {
-    use gotatun::tun::IpRecv;
     use zerocopy::IntoBytes;
 
     let mut packets = ip_recv.recv(pool).await.unwrap();
@@ -1431,8 +1430,8 @@ async fn recv_ipv4_tcp(
     }
 }
 
-async fn send_ipv4_tcp_ack(
-    ip_send: &mut crate::netstack::bridge::BridgeIpSend,
+async fn send_ipv4_tcp_ack<S: IpSend>(
+    ip_send: &mut S,
     pool: &mut gotatun::packet::PacketBufPool<4096>,
     spec: TcpReplySpec<'_>,
 ) {
@@ -2103,6 +2102,112 @@ fn tun_test_endpoint() -> (
     let endpoint = crate::netstack::TunEndpoint::from_owned_fd(OwnedFd::from(tun_side), 1500)
         .expect("endpoint from socketpair fd");
     (endpoint, peer_side)
+}
+
+/// The local userspace TCP stack (the DoH transport) must complete a
+/// handshake and a data round trip through the shared TUN endpoint:
+/// outbound packets are routed with per-tunnel source NAT, and replies
+/// are reverse-NATed back to the stack's local sink instead of the TUN
+/// fd.
+#[tokio::test]
+async fn test_local_tcp_stack_round_trips_through_tun_endpoint() {
+    use crate::netstack::local::LocalTcpStack;
+
+    let (endpoint, _peer) = tun_test_endpoint();
+    let (mut ip_send, mut ip_recv) = endpoint.attach_tunnel(
+        "wgcf-001",
+        vec!["1.1.1.1/32".parse().unwrap()],
+        vec!["10.0.0.2/32".parse().unwrap()],
+    );
+    let stack = LocalTcpStack::attach(Arc::clone(&endpoint)).expect("local stack attaches");
+
+    const BUDGET: Duration = Duration::from_secs(5);
+    let peer = tokio::spawn(async move {
+        let mut pool = gotatun::packet::PacketBufPool::<4096>::new(16);
+        let syn = tokio::time::timeout(BUDGET, recv_ipv4_tcp(&mut ip_recv, &mut pool))
+            .await
+            .expect("SYN must arrive");
+        assert!(syn.syn, "first packet is a SYN");
+        assert_eq!(
+            syn.src_ip,
+            [10, 0, 0, 2],
+            "outbound SYN carries the tunnel's interface address (source NAT)"
+        );
+        assert_eq!(syn.dst_ip, [1, 1, 1, 1]);
+        let server_isn = 50000u32;
+        send_ipv4_tcp_ack(
+            &mut ip_send,
+            &mut pool,
+            TcpReplySpec {
+                src_ip: syn.dst_ip,
+                dst_ip: syn.src_ip,
+                src_port: syn.dst_port,
+                dst_port: syn.src_port,
+                seq: server_isn,
+                ack: syn.seq + 1,
+                syn: true,
+                fin: false,
+                payload: &[],
+            },
+        )
+        .await;
+
+        let ack = tokio::time::timeout(BUDGET, recv_ipv4_tcp(&mut ip_recv, &mut pool))
+            .await
+            .expect("handshake ACK must arrive");
+        assert!(ack.ack, "third handshake packet is an ACK");
+
+        let request = tokio::time::timeout(BUDGET, recv_ipv4_tcp(&mut ip_recv, &mut pool))
+            .await
+            .expect("request bytes must arrive");
+        assert_eq!(request.payload, b"PING_DATA");
+
+        let request_len = request.payload.len() as u32;
+        send_ipv4_tcp_ack(
+            &mut ip_send,
+            &mut pool,
+            TcpReplySpec {
+                src_ip: request.dst_ip,
+                dst_ip: request.src_ip,
+                src_port: request.dst_port,
+                dst_port: request.src_port,
+                seq: server_isn + 1,
+                ack: request.seq + request_len,
+                syn: false,
+                fin: false,
+                payload: b"PONG_DATA",
+            },
+        )
+        .await;
+    });
+
+    let dst = SocketAddr::from(([1, 1, 1, 1], 443));
+    let mut stream = tokio::time::timeout(BUDGET, stack.tcp_connect(dst))
+        .await
+        .expect("connect must finish within the budget")
+        .expect("tcp_connect must succeed through the endpoint");
+    stream
+        .write_all(b"PING_DATA")
+        .await
+        .expect("write must succeed");
+    stream.flush().await.expect("flush must succeed");
+
+    let mut buf = [0u8; 9];
+    tokio::time::timeout(BUDGET, stream.read_exact(&mut buf))
+        .await
+        .expect("read must finish within the budget")
+        .expect("read must succeed");
+    assert_eq!(&buf, b"PONG_DATA");
+
+    peer.await.expect("peer task must finish");
+    assert_eq!(
+        endpoint.stats_snapshot().packets_written,
+        0,
+        "local-sink replies must be delivered to the stack, not written to the TUN fd"
+    );
+    drop(stream);
+    drop(stack);
+    endpoint.shutdown().await;
 }
 
 #[tokio::test]
