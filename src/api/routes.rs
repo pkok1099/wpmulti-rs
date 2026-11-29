@@ -295,7 +295,12 @@ fn handle_status_request(manager: &Arc<TunnelManager>, uptime_secs: u64) -> Http
         "active_connections": active_connections,
         "rx_bytes": rx_bytes,
         "tx_bytes": tx_bytes,
-        "listeners": listeners
+        "listeners": listeners,
+        // Whether the configured proxy listener set is actually bound: an
+        // empty `listeners` array alone cannot tell "none configured"
+        // apart from "configured but down" (a failed rebind leaves the
+        // set stopped until the next apply retries it).
+        "listeners_running": manager.listeners().is_started()
     }))
 }
 

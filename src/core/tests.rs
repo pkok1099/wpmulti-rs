@@ -1,6 +1,6 @@
 //! Unit tests for Milestone 4: Multi-Tunnel Manager & Scalable Lifecycle.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -992,6 +992,85 @@ async fn test_apply_runtime_config_restarts_shared_listener_on_bind_change() {
         .await
         .is_err(),
         "old shared listener must stop accepting after rotation"
+    );
+
+    manager.stop().await.expect("stop manager");
+}
+
+#[tokio::test]
+async fn test_apply_runtime_config_recovers_listeners_after_failed_rebind() {
+    // Audit `core.listener.failed-rebind-latches-supervisor-stopped`: a
+    // rebind that could not bind latched the supervisor stopped, so every
+    // later apply returned at the `is_started` guard and the daemon kept
+    // zero proxy listeners until a restart. Once the port is free, a
+    // re-apply of the same config must bind it again.
+    let temp_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let port_live = temp_listener.local_addr().expect("local addr").port();
+    drop(temp_listener);
+
+    let mut config = MainConfig::default();
+    config.per_tunnel.enabled = false;
+    config.shared_listeners = vec![SharedListenerSettings {
+        name: "s5".to_string(),
+        listener_type: ListenerType::Socks5,
+        bind: SocketAddr::new("127.0.0.1".parse().expect("loopback"), port_live),
+        auth_mode: AuthMode::None,
+        global_password: None,
+        default_strategy: PoolStrategy::RoundRobin,
+        allow_anonymous: true,
+        pool: TunnelPoolSelection::All,
+        ip_mode: None,
+    }];
+    let manager = TunnelManager::new(config, vec![make_test_tunnel_config("wgcf-rebind")]).unwrap();
+    manager.start().await.expect("start manager");
+    assert!(manager.listeners().is_started(), "listener set must be up");
+
+    // Hold a second port so the rebind to it fails with EADDRINUSE.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupied");
+    let port_busy = occupied.local_addr().expect("local addr").port();
+    let mut retry_cfg = manager.config_snapshot();
+    retry_cfg.shared_listeners[0].bind =
+        SocketAddr::new("127.0.0.1".parse().expect("loopback"), port_busy);
+    manager
+        .apply_runtime_config(retry_cfg.clone())
+        .await
+        .expect("config apply succeeds even when the rebind cannot bind");
+    assert!(
+        !manager.listeners().is_started(),
+        "a failed rebind must report the listener set as down"
+    );
+    assert!(
+        manager.listeners().list_listeners().is_empty(),
+        "a failed rebind leaves no listener bound"
+    );
+
+    drop(occupied);
+
+    // The identical config now binds: recovery must not need a restart.
+    manager
+        .apply_runtime_config(retry_cfg)
+        .await
+        .expect("retry apply");
+    assert!(
+        manager.listeners().is_started(),
+        "re-applying after the port is freed must bring the listener set back"
+    );
+    assert!(
+        manager
+            .listeners()
+            .list_listeners()
+            .iter()
+            .any(|l| l.is_shared && l.address.port() == port_busy),
+        "the recovered listener must be bound to the newly configured port"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(SocketAddr::new(
+            "127.0.0.1".parse().expect("loopback"),
+            port_busy
+        ))
+        .await
+        .is_ok(),
+        "the recovered listener must accept connections"
     );
 
     manager.stop().await.expect("stop manager");
@@ -2493,6 +2572,210 @@ async fn test_per_tunnel_default_pool_rejects_anonymous_for_override_tunnel() {
     drop(target);
 }
 
+/// Regression (audit run-2,
+/// `proxy.auth.per-tunnel-selection-check-unrate-limited`): in PerTunnel
+/// mode the auth-time check accepts a tag selector provisionally (it
+/// cannot know which tunnel the tag resolves to), and the authoritative
+/// per-tunnel password check runs at selection time. That rejection used
+/// to be uncounted while the provisional auth success cleared the source
+/// IP's record, so the tunnel's password could be guessed without limit.
+/// Now every selection-time rejection charges the source, and the
+/// record is only cleared by an authoritative check.
+#[tokio::test]
+async fn test_per_tunnel_selection_check_charges_failed_auth() {
+    use crate::proxy::router::{MAX_FAILED_AUTH_ATTEMPTS, SHARED_FAILED_AUTH_LIMITER};
+
+    let registry = Arc::new(TunnelRegistry::new());
+    registry
+        .register(TunnelEntry::new(
+            "wgcf-premium-01",
+            make_test_tunnel_config("wgcf-premium-01"),
+            LifecycleMode::Lazy,
+        ))
+        .unwrap();
+    let lifecycle = LifecycleController::new(
+        Arc::clone(&registry),
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+    );
+    let mut passwords = std::collections::HashMap::new();
+    passwords.insert("wgcf-premium-01".to_string(), "correct-horse".to_string());
+    // The shipped example shape: per_tunnel mode, an override password,
+    // no listener global_password, anonymous access allowed.
+    let router = MultiTenantRouter::new(
+        lifecycle,
+        Arc::clone(&registry),
+        PoolStrategy::RoundRobin,
+        true,
+    )
+    .with_auth(AuthMode::PerTunnel, None)
+    .with_per_tunnel_passwords(passwords);
+
+    let tag_selector = TunnelSelector::ByTag("wgcf-premium-01".to_string());
+    assert!(
+        router.defers_credential_check(&tag_selector),
+        "a tag selector cannot be checked at auth time, so its check is deferred"
+    );
+    assert!(
+        !router.defers_credential_check(&TunnelSelector::ById("wgcf-premium-01".to_string())),
+        "a ById selector is checked authoritatively at auth time"
+    );
+
+    let ip: IpAddr = "127.0.0.11".parse().unwrap();
+    assert!(!SHARED_FAILED_AUTH_LIMITER.is_blocked(ip));
+
+    for attempt in 0..MAX_FAILED_AUTH_ATTEMPTS {
+        // Auth time accepts the guess provisionally for a tag selector.
+        assert!(
+            router
+                .authenticate(Some(("tag:wgcf-premium-01", "wrong")))
+                .is_ok(),
+            "a tag selector is accepted provisionally at auth time"
+        );
+        // Selection is the authoritative check and rejects it.
+        let Err(err) = router
+            .select_tunnel_for_peer(
+                &tag_selector,
+                Some(("tag:wgcf-premium-01", "wrong")),
+                Some(ip),
+            )
+            .await
+        else {
+            panic!("a wrong per-tunnel password must be rejected at selection");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        if attempt + 1 < MAX_FAILED_AUTH_ATTEMPTS {
+            assert!(
+                !SHARED_FAILED_AUTH_LIMITER.is_blocked(ip),
+                "the source must not be blocked before {MAX_FAILED_AUTH_ATTEMPTS} failures"
+            );
+        }
+    }
+    assert!(
+        SHARED_FAILED_AUTH_LIMITER.is_blocked(ip),
+        "selection-time rejections must count against the source IP"
+    );
+
+    // The tunnel's own password still opens it from an unblocked source.
+    let other: IpAddr = "127.0.0.12".parse().unwrap();
+    assert!(!SHARED_FAILED_AUTH_LIMITER.is_blocked(other));
+    let target = router
+        .select_tunnel_for_peer(
+            &tag_selector,
+            Some(("tag:wgcf-premium-01", "correct-horse")),
+            Some(other),
+        )
+        .await
+        .expect("the tunnel's own password must open it");
+    assert_eq!(target.tunnel_id(), Some("wgcf-premium-01"));
+    drop(target);
+}
+
+/// One SOCKS5 tag-selector guess over an in-process duplex pair: greeting,
+/// RFC 1929 auth, then a CONNECT to a public TEST-NET address. Returns
+/// `(auth_status, connect_reply)`, where `connect_reply` is `0xff` when
+/// auth was refused and no command was sent.
+async fn socks5_tag_selector_guess(router: Arc<dyn TunnelRouter>, peer_ip: IpAddr) -> (u8, u8) {
+    let (mut client, server) = tokio::io::duplex(4096);
+    let r = Arc::clone(&router);
+    let task = tokio::spawn(async move {
+        let _ =
+            crate::proxy::socks5::handle_socks5_with_addrs(server, r, None, Some(peer_ip)).await;
+    });
+
+    client
+        .write_all(&[0x05, 1, 0x02]) // SOCKS5, one method: username/password
+        .await
+        .unwrap();
+    let mut greeting = [0u8; 2];
+    client.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(greeting, [0x05, 0x02], "the server must pick USER_PASS");
+
+    let user: &[u8] = b"tag:wgcf-premium-01";
+    let pass: &[u8] = b"wrong";
+    let mut auth = vec![0x01, user.len() as u8];
+    auth.extend_from_slice(user);
+    auth.push(pass.len() as u8);
+    auth.extend_from_slice(pass);
+    client.write_all(&auth).await.unwrap();
+    let mut status = [0u8; 2];
+    client.read_exact(&mut status).await.unwrap();
+    let auth_status = status[1];
+
+    let connect_reply = if auth_status == 0x00 {
+        // CONNECT 192.0.2.1:443 — TEST-NET-1, never dialed: the
+        // selection-time credential check rejects before any dial.
+        client
+            .write_all(&[0x05, 0x01, 0x00, 0x01, 192, 0, 2, 1, 0x01, 0xbb])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        reply[1]
+    } else {
+        0xff
+    };
+
+    drop(client);
+    let _ = task.await;
+    (auth_status, connect_reply)
+}
+
+/// Regression (audit run-2,
+/// `proxy.auth.per-tunnel-selection-check-unrate-limited`) end to end
+/// through the SOCKS5 handler: the provisional auth success must not
+/// clear the source's failure record, so five wrong tag-selector guesses
+/// block the source and the sixth attempt is refused at auth time.
+#[tokio::test]
+async fn test_socks5_per_tunnel_selection_guesses_block_the_source() {
+    use crate::proxy::router::{MAX_FAILED_AUTH_ATTEMPTS, SHARED_FAILED_AUTH_LIMITER};
+
+    let registry = Arc::new(TunnelRegistry::new());
+    registry
+        .register(TunnelEntry::new(
+            "wgcf-premium-01",
+            make_test_tunnel_config("wgcf-premium-01"),
+            LifecycleMode::Lazy,
+        ))
+        .unwrap();
+    let lifecycle = LifecycleController::new(
+        Arc::clone(&registry),
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+    );
+    let mut passwords = std::collections::HashMap::new();
+    passwords.insert("wgcf-premium-01".to_string(), "correct-horse".to_string());
+    let router: Arc<dyn TunnelRouter> = MultiTenantRouter::new(
+        lifecycle,
+        Arc::clone(&registry),
+        PoolStrategy::RoundRobin,
+        true,
+    )
+    .with_auth(AuthMode::PerTunnel, None)
+    .with_per_tunnel_passwords(passwords);
+
+    let ip: IpAddr = "127.0.0.13".parse().unwrap();
+    assert!(!SHARED_FAILED_AUTH_LIMITER.is_blocked(ip));
+
+    // Each guess is accepted at auth time (provisionally) and rejected by
+    // the authoritative selection-time check; the rejection is counted.
+    for _ in 0..MAX_FAILED_AUTH_ATTEMPTS {
+        let (auth_status, connect_reply) = socks5_tag_selector_guess(Arc::clone(&router), ip).await;
+        assert_eq!(auth_status, 0x00, "the guess is accepted provisionally");
+        assert_ne!(
+            connect_reply, 0x00,
+            "the selection-time check must reject the wrong password"
+        );
+    }
+
+    // The source is now blocked: the next attempt never reaches the
+    // credential check and gets the same 0x01 refusal a wrong password
+    // produces, without revealing which of the two it was.
+    let (auth_status, connect_reply) = socks5_tag_selector_guess(Arc::clone(&router), ip).await;
+    assert_eq!(auth_status, 0x01, "the blocked source must be refused");
+    assert_eq!(connect_reply, 0xff, "no command may run after a refusal");
+}
+
 #[test]
 fn test_health_tracker_half_open_single_trial_and_failure_rearms_cooldown() {
     use crate::core::health::{HealthStatus, TunnelHealthTracker};
@@ -3183,6 +3466,49 @@ fn test_in_place_fallback_shrinks_tightens_perms_and_reports_errors() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn test_write_config_atomically_uses_rename_when_parent_is_writable() {
+    use std::os::unix::fs::MetadataExt;
+
+    // The packaged unit now grants the config *directory* (not just the
+    // file), so the atomic writer must take the create-temp + rename path
+    // rather than the truncate-in-place fallback (audit run-2,
+    // `packaging.debian.postinst.non-atomic-config-save-is-only-save-path`).
+    let temp = tempfile::TempDir::new().unwrap();
+    let cfg_path = temp.path().join("wpmulti.toml");
+    crate::core::write_config_atomically(&cfg_path, "initial = true\n")
+        .await
+        .unwrap();
+    let first = std::fs::metadata(&cfg_path).unwrap().ino();
+
+    crate::core::write_config_atomically(&cfg_path, "updated = true\n")
+        .await
+        .unwrap();
+    let second = std::fs::metadata(&cfg_path).unwrap().ino();
+
+    // A rename replaces the directory entry, so the inode changes; an
+    // in-place rewrite would keep it.
+    assert_ne!(
+        first, second,
+        "config save rewrote the file in place; the atomic rename path was not used"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        "updated = true\n"
+    );
+
+    let leftovers: Vec<_> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind: {leftovers:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_write_config_atomically_fallback_when_parent_dir_read_only() {
     use std::os::unix::fs::PermissionsExt;

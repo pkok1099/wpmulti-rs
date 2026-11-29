@@ -95,6 +95,10 @@ async fn test_status_endpoint() {
     assert_eq!(json_val["unhealthy_tunnels"], 0);
     assert_eq!(json_val["total_connections"], 0);
     assert!(json_val["listeners"].is_array());
+    assert_eq!(
+        json_val["listeners_running"], false,
+        "listeners_running must report the listener set as down before start"
+    );
 }
 
 #[tokio::test]

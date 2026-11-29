@@ -627,7 +627,18 @@ impl TunnelManager {
     /// applied and persisted by the caller, so failing here would report
     /// a failure while the new config is live.
     async fn reconcile_listeners_after_apply(&self, old_cfg: &MainConfig) {
-        if !self.listeners.is_started() {
+        // A failed rebind leaves the supervisor stopped with no listener
+        // bound; only "never asked to run" may skip reconciling, or one
+        // failed bind would block every later apply from retrying
+        // (audit, `core.listener.failed-rebind-latches-supervisor-stopped`).
+        if !self.listeners.is_started() && !self.listeners.needs_start() {
+            return;
+        }
+        // A start is already binding the configured set (boot, or another
+        // apply). Two concurrent `start_all` calls stop each other's loops
+        // through the shared shutdown channel and leave `started` claiming
+        // listeners that are no longer running, so skip instead.
+        if self.listeners.is_starting() {
             return;
         }
         let new_cfg = self.config.read().clone();
@@ -640,7 +651,10 @@ impl TunnelManager {
         // capture their credential and ports at start; a flip or a
         // credential/port change restarts only the dedicated set.
         let dedicated_changed = old_cfg.per_tunnel != new_cfg.per_tunnel;
-        if shared_identity_changed {
+        // Nothing is live after a failed start, so the configured set is
+        // bound even when the config itself did not change (a retry of the
+        // apply that failed to bind).
+        if shared_identity_changed || !self.listeners.is_started() {
             self.listeners.stop().await;
             if let Err(e) = self
                 .listeners

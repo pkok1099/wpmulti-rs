@@ -50,6 +50,18 @@ pub struct ListenerSupervisor {
     shutdown_tx: watch::Sender<bool>,
     handles: Mutex<Vec<ListenerHandle>>,
     started: AtomicBool,
+    /// Set while a `start_all` attempt is in flight and left set when it
+    /// fails with no listener bound, so a later config apply can retry
+    /// instead of being blocked by the `started` latch until a daemon
+    /// restart (audit, `core.listener.failed-rebind-latches-supervisor-stopped`).
+    needs_start: AtomicBool,
+    /// Set only while a `start_all` call is running. The retry path in
+    /// `TunnelManager::reconcile_listeners_after_apply` must not start a
+    /// second listener set while the boot-time `start_all` is still
+    /// binding: the two would stop each other's freshly spawned loops and
+    /// leave `started = true` over dead handles (review of audit run-2,
+    /// `core.listener.failed-rebind-latches-supervisor-stopped`).
+    starting: AtomicBool,
     drain_timeout_ms: Arc<AtomicU64>,
     /// Daemon-wide connection semaphore shared by every listener loop
     /// (audit run-1, `listener-per-listener-conn-cap-no-global-cap`):
@@ -88,6 +100,8 @@ impl ListenerSupervisor {
             shutdown_tx,
             handles: Mutex::new(Vec::new()),
             started: AtomicBool::new(false),
+            needs_start: AtomicBool::new(false),
+            starting: AtomicBool::new(false),
             drain_timeout_ms: Arc::new(AtomicU64::new(500)),
             global_conn_sem: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LISTENER_CONNS)),
             ip_tracker: Arc::new(PerIpConnTracker::default()),
@@ -97,6 +111,18 @@ impl ListenerSupervisor {
     /// Return whether `start_all` has been invoked on this supervisor.
     pub fn is_started(&self) -> bool {
         self.started.load(Ordering::Relaxed)
+    }
+
+    /// Return whether a start attempt is in flight or failed, leaving no
+    /// listeners bound. Distinguishes "never asked to run" from "asked,
+    /// failed, and therefore safe to retry".
+    pub fn needs_start(&self) -> bool {
+        self.needs_start.load(Ordering::Relaxed)
+    }
+
+    /// Return whether a `start_all` call is in flight.
+    pub fn is_starting(&self) -> bool {
+        self.starting.load(Ordering::Relaxed)
     }
 
     /// Snapshot the connection-budget state shared by every listener
@@ -115,7 +141,24 @@ impl ListenerSupervisor {
         registry: &Arc<TunnelRegistry>,
         lifecycle: &Arc<LifecycleController>,
     ) -> Result<Vec<ActiveListenerInfo>, CoreError> {
+        self.starting.store(true, Ordering::Relaxed);
+        let result = self.start_all_inner(config, registry, lifecycle).await;
+        self.starting.store(false, Ordering::Relaxed);
+        result
+    }
+
+    async fn start_all_inner(
+        &self,
+        config: &MainConfig,
+        registry: &Arc<TunnelRegistry>,
+        lifecycle: &Arc<LifecycleController>,
+    ) -> Result<Vec<ActiveListenerInfo>, CoreError> {
         let _ = self.shutdown_tx.send(false);
+        // Left set unless every listener binds: a failed start must not
+        // latch the supervisor stopped, or the daemon serves no proxy
+        // listener until restart (audit,
+        // `core.listener.failed-rebind-latches-supervisor-stopped`).
+        self.needs_start.store(true, Ordering::Relaxed);
         let mut started = Vec::new();
 
         // 1. Start dedicated per-tunnel listeners if enabled
@@ -161,6 +204,7 @@ impl ListenerSupervisor {
         }
 
         self.started.store(true, Ordering::Relaxed);
+        self.needs_start.store(false, Ordering::Relaxed);
         Ok(started)
     }
 
