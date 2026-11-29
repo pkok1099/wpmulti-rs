@@ -48,20 +48,27 @@ impl std::str::FromStr for WgConfig {
 /// verify the opened file with `fstat` (`File::metadata`) before
 /// reading: the open alone does not prove the target is a regular file
 /// of bounded size.
+///
+/// The open is non-blocking (`O_NONBLOCK`) so a FIFO swapped in after
+/// enumeration cannot stall it before the post-open `fstat` rejects the
+/// descriptor (audit run-1,
+/// `config/open-no-follow-blocking-open-before-type-check`).
+/// `O_NONBLOCK` has no effect on reads from a regular file.
 pub(crate) fn open_no_follow(path: &Path) -> Result<std::fs::File, std::io::Error> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW)
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
     };
     opts.open(path)
 }
 
-fn read_wg_conf_bounded(path: &Path) -> Result<String, WgConfError> {
-    use std::io::Read as _;
-    let mut file = open_no_follow(path)?;
+/// Open `path` without following a symlink, verify the opened inode with
+/// post-open `fstat`, and read it under [`MAX_WG_CONF_SIZE`].
+pub(crate) fn read_wg_conf_bounded(path: &Path) -> Result<String, WgConfError> {
+    let file = open_no_follow(path)?;
     // Post-open `fstat` on the opened file descriptor: the size and
     // file-type checks describe the inode actually read, not the path
     // as it existed when it was enumerated.
@@ -78,8 +85,27 @@ fn read_wg_conf_bounded(path: &Path) -> Result<String, WgConfError> {
             max: MAX_WG_CONF_SIZE,
         });
     }
+    read_wg_conf_after_fstat(&file)
+}
+
+/// Read a handle whose inode was already accepted by `fstat` (regular
+/// file, `len` within [`MAX_WG_CONF_SIZE`]).
+///
+/// One byte past the cap is read: the `fstat` describes the file at open
+/// time, so a file that grew afterwards must be rejected instead of read
+/// unbounded. Split out so tests can drive that growth path on a handle
+/// that already passed the `fstat` check.
+pub(crate) fn read_wg_conf_after_fstat(file: &std::fs::File) -> Result<String, WgConfError> {
+    use std::io::Read as _;
     let mut content = String::new();
-    file.read_to_string(&mut content)?;
+    file.take(MAX_WG_CONF_SIZE as u64 + 1)
+        .read_to_string(&mut content)?;
+    if content.len() > MAX_WG_CONF_SIZE {
+        return Err(WgConfError::InputTooLarge {
+            size: content.len(),
+            max: MAX_WG_CONF_SIZE,
+        });
+    }
     Ok(content)
 }
 

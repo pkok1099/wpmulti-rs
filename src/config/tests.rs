@@ -219,6 +219,51 @@ fn test_wg_conf_invalid_base64_offset_points_at_first_bad_byte() {
 // 6. Main wpmulti.toml Parsing with Full Schema
 // =========================================================================
 #[test]
+fn test_shared_listener_without_auth_keys_is_rejected() {
+    // audit run-2, `proxy.auth.auth-mode-none-allow-anonymous-false-fail-open`:
+    // `auth_mode` defaults to "none" and `allow_anonymous` to false, so a
+    // stanza that sets neither key used to admit any client that sent a
+    // fabricated credential. It is now a load error.
+    let bare = r#"
+        [global]
+        config_dir = "/tmp/confs"
+
+        [[shared_listener]]
+        name = "bare"
+        bind = "127.0.0.1:1080"
+    "#;
+    let err = MainConfig::from_toml_str(bare).expect_err("must fail at load");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("allow_anonymous") && msg.contains("auth_mode"),
+        "error must name both knobs and how to fix it, got: {msg}"
+    );
+
+    let open_listener = r#"
+        [global]
+        config_dir = "/tmp/confs"
+
+        [[shared_listener]]
+        name = "open"
+        bind = "127.0.0.1:1080"
+        allow_anonymous = true
+    "#;
+    MainConfig::from_toml_str(open_listener).expect("anonymous listener must load");
+
+    let authed_listener = r#"
+        [global]
+        config_dir = "/tmp/confs"
+
+        [[shared_listener]]
+        name = "authed"
+        bind = "127.0.0.1:1080"
+        auth_mode = "global"
+        global_password = "dummy-pass"
+    "#;
+    MainConfig::from_toml_str(authed_listener).expect("password listener must load");
+}
+
+#[test]
 fn test_toml_config_full_schema() {
     let toml_str = r#"
         [global]
@@ -442,14 +487,28 @@ fn test_none_mode_password_is_rejected_and_dedicated_fallback() {
     let err = MainConfig::from_toml_str(none_with_password).expect_err("none + password must fail");
     assert!(err.to_string().contains("none"), "{err}");
 
-    // Same listener without a password is fine.
-    let none_without_password = r#"
+    // Same listener without a password and without anonymous access is
+    // now a load error too (audit run-2): auth_mode none verifies nothing,
+    // so it can only serve anonymous clients.
+    let none_without_anonymous = r#"
         [[shared_listener]]
         name = "plain"
         bind = "127.0.0.1:1080"
         auth_mode = "none"
     "#;
-    assert!(MainConfig::from_toml_str(none_without_password).is_ok());
+    let err = MainConfig::from_toml_str(none_without_anonymous)
+        .expect_err("none + allow_anonymous = false must fail");
+    assert!(err.to_string().contains("allow_anonymous"), "{err}");
+
+    // An open listener is the shape auth_mode none can serve.
+    let none_with_anonymous = r#"
+        [[shared_listener]]
+        name = "plain"
+        bind = "127.0.0.1:1080"
+        auth_mode = "none"
+        allow_anonymous = true
+    "#;
+    assert!(MainConfig::from_toml_str(none_with_anonymous).is_ok());
 
     // Audit run-1 (high): dedicated listeners fall back to the single
     // enforced global password.
@@ -683,6 +742,7 @@ fn test_toml_config_rejects_unknown_tunnel_references() {
         type = "socks5"
         bind = "127.0.0.1:1080"
         pool = ["wgcf-001"]
+        allow_anonymous = true
         "#,
     )
     .expect("base config");
@@ -948,6 +1008,102 @@ fn test_load_tunnel_configs_from_dir_partial_rejects_symlink() {
 }
 
 #[test]
+#[cfg(unix)]
+fn test_conf_fifo_is_rejected_without_blocking() {
+    // A regular `.conf` swapped for a FIFO between enumeration and open
+    // must not stall `open` forever: the open carries `O_NONBLOCK`, so
+    // the post-open `fstat` can reject the FIFO as a non-regular file
+    // instead of the open blocking until a writer appears (audit run-1,
+    // `config/open-no-follow-blocking-open-before-type-check`).
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let fifo = temp_dir.path().join("fifo.conf");
+    let Ok(status) = std::process::Command::new("mkfifo").arg(&fifo).status() else {
+        eprintln!("mkfifo unavailable; skipping FIFO rejection test");
+        return;
+    };
+    if !status.success() {
+        eprintln!("mkfifo failed; skipping FIFO rejection test");
+        return;
+    }
+
+    let err = load_tunnel_config_from_file(&fifo).expect_err("FIFO must be rejected");
+    assert!(
+        err.to_string().contains("not a regular file"),
+        "FIFO must be rejected as non-regular, got: {err}"
+    );
+    assert!(
+        WgConfig::from_file(&fifo).is_err(),
+        "the parse entry point must reject the FIFO too"
+    );
+
+    // The directory loader skips the FIFO at enumeration (its
+    // `file_type` is not a regular file).
+    let partial =
+        load_tunnel_configs_from_dir_partial(temp_dir.path()).expect("partial load succeeds");
+    assert!(partial.configs.is_empty());
+    assert!(partial.failures.is_empty());
+}
+
+#[test]
+fn test_oversized_conf_file_is_rejected_with_size_limit() {
+    // The size bound must reject a real file on disk, not only an
+    // in-memory string, and the error must still name the limit
+    // (audit run-1, `config/open-no-follow-blocking-open-before-type-check`).
+    use crate::config::wg_conf::{MAX_WG_CONF_SIZE, WgConfError, read_wg_conf_after_fstat};
+    use std::io::Write as _;
+
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let path = temp_dir.path().join("huge.conf");
+    std::fs::write(&path, "#".repeat(MAX_WG_CONF_SIZE + 1)).unwrap();
+
+    let expected = format!("exceeds maximum size of {MAX_WG_CONF_SIZE} bytes");
+    let err = load_tunnel_config_from_file(&path).expect_err("oversized file must be rejected");
+    assert!(
+        err.to_string().contains(&expected),
+        "error must name the size limit, got: {err}"
+    );
+
+    let err = WgConfig::from_file(&path).expect_err("oversized file must be rejected");
+    assert!(
+        matches!(&err, WgConfError::InputTooLarge { .. }),
+        "oversized file must report InputTooLarge, got: {err}"
+    );
+
+    // The directory loader quarantines it rather than loading it.
+    let partial =
+        load_tunnel_configs_from_dir_partial(temp_dir.path()).expect("partial load succeeds");
+    assert!(partial.configs.is_empty());
+    assert_eq!(partial.failures.len(), 1);
+    assert!(partial.failures[0].error.contains(&expected));
+
+    // The `fstat` check alone cannot catch a file that grows after it:
+    // extend a file past the cap through a second handle after the first
+    // handle was opened (and `fstat`-verified) at a legal size, then read
+    // that handle. Only the `take(MAX+1)` + post-read cap can reject it.
+    let grown = temp_dir.path().join("grown.conf");
+    std::fs::write(&grown, "#").expect("write small conf");
+    let verified = std::fs::File::open(&grown).expect("open small conf");
+    let opened_len = verified.metadata().expect("fstat small conf").len();
+    assert!(opened_len <= MAX_WG_CONF_SIZE as u64);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&grown)
+        .expect("reopen for append")
+        .write_all(&b"#".repeat(MAX_WG_CONF_SIZE))
+        .expect("grow past the cap");
+    assert!(
+        verified.metadata().expect("re-fstat grown conf").len() > MAX_WG_CONF_SIZE as u64,
+        "the file must really have grown after the fstat"
+    );
+    let err = read_wg_conf_after_fstat(&verified)
+        .expect_err("growth past the cap after fstat must be rejected");
+    assert!(
+        matches!(&err, WgConfError::InputTooLarge { max, .. } if *max == MAX_WG_CONF_SIZE),
+        "post-read cap must report InputTooLarge at the limit, got: {err}"
+    );
+}
+
+#[test]
 fn test_ip_mode_helpers_and_parsing() {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -992,6 +1148,7 @@ fn test_ip_mode_listener_validation() {
         type = "socks5"
         bind = "127.0.0.1:1080"
         ip_mode = "ipv4_only"
+        allow_anonymous = true
     "#;
     let cfg: MainConfig = toml::from_str(valid_toml).unwrap();
     cfg.validate()
@@ -1201,6 +1358,7 @@ name = "shared-socks"
 type = "socks5"
 bind = "127.0.0.1:18080"
 auth_mode = "none"
+allow_anonymous = true
 "#;
     let cfg: MainConfig = toml::from_str(toml_conflict).unwrap();
     let err = cfg.validate().unwrap_err();
@@ -1224,6 +1382,7 @@ name = "shared-socks"
 type = "socks5"
 bind = "127.0.0.1:11080"
 auth_mode = "none"
+allow_anonymous = true
 "#;
     let base_cfg: MainConfig = toml::from_str(base_conflict).unwrap();
     let base_err = base_cfg.validate().unwrap_err().to_string();

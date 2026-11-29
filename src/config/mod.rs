@@ -21,7 +21,7 @@ pub use wg_conf::{
     strip_comment,
 };
 
-use wg_conf::open_no_follow;
+use wg_conf::MAX_WG_CONF_SIZE;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -62,32 +62,27 @@ pub fn load_tunnel_config_from_file<P: AsRef<Path>>(path: P) -> Result<TunnelCon
         })?
         .to_string();
 
-    // Open without following symlinks and verify the opened inode with
-    // post-open `fstat` (audit run-1,
-    // `config/wg-conf-dir-loader-symlink-toctou`): a symlink swapped in
-    // after enumeration must not redirect this read outside the config
-    // directory, and the size bound must describe the file actually read.
-    let mut file = open_no_follow(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(ConfigError::WgConf(format!(
-            "File '{}' is not a regular file",
-            path.display()
-        )));
-    }
-    if meta.len() > MAX_WG_CONF_BYTES {
-        return Err(ConfigError::WgConf(format!(
-            "File '{}' exceeds maximum size of {} bytes",
-            path.display(),
-            MAX_WG_CONF_BYTES
-        )));
-    }
-    let mut content = String::new();
-    std::io::Read::read_to_string(&mut file, &mut content)?;
+    // No-follow open, post-open `fstat`, and the read bound all live in
+    // the canonical reader in `wg_conf` (audit run-1,
+    // `config/wg-conf-dir-loader-symlink-toctou`).
+    let content = read_conf_bounded(path)?;
     load_tunnel_config_from_str(id, &content)
 }
 
-const MAX_WG_CONF_BYTES: u64 = 1024 * 1024;
+/// Delegate to the canonical bounded reader in [`wg_conf`], keeping this
+/// module's historical error wording that callers and tests match on.
+fn read_conf_bounded(path: &Path) -> Result<String, ConfigError> {
+    wg_conf::read_wg_conf_bounded(path).map_err(|e| {
+        if matches!(&e, WgConfError::InputTooLarge { .. }) {
+            ConfigError::WgConf(format!(
+                "File '{}' exceeds maximum size of {MAX_WG_CONF_SIZE} bytes",
+                path.display()
+            ))
+        } else {
+            ConfigError::WgConf(e.to_string())
+        }
+    })
+}
 
 fn validate_tunnel_id(id: &str) -> Result<(), ConfigError> {
     if id.trim().is_empty() || id == "." || id == ".." {
@@ -273,26 +268,11 @@ pub fn load_tunnel_configs_from_dir_partial<P: AsRef<Path>>(
         }
 
         let loaded = (|| -> Result<(WgInterfaceConfig, Vec<WgPeerConfig>), ConfigError> {
-            // Open without following symlinks and verify the opened inode
-            // with post-open `fstat` (audit run-1,
-            // `config/wg-conf-dir-loader-symlink-toctou`).
-            let mut file = open_no_follow(&path)?;
-            let meta = file.metadata()?;
-            if !meta.file_type().is_file() {
-                return Err(ConfigError::WgConf(format!(
-                    "File '{}' is not a regular file",
-                    path.display()
-                )));
-            }
-            if meta.len() > MAX_WG_CONF_BYTES {
-                return Err(ConfigError::WgConf(format!(
-                    "File '{}' exceeds maximum size of {} bytes",
-                    path.display(),
-                    MAX_WG_CONF_BYTES
-                )));
-            }
-            let mut content = String::new();
-            std::io::Read::read_to_string(&mut file, &mut content)?;
+            // Bounded, non-blocking, no-follow read with post-open
+            // `fstat` (audit run-1,
+            // `config/wg-conf-dir-loader-symlink-toctou` and
+            // `config/open-no-follow-blocking-open-before-type-check`).
+            let content = read_conf_bounded(&path)?;
             parse_wg_conf(&content)
                 .map_err(|e| ConfigError::WgConf(format!("Failed parsing {}: {e}", path.display())))
         })();
