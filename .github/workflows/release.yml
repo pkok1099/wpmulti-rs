@@ -165,9 +165,23 @@ jobs:
           path: target/aarch64-linux-android/release-android/libwpmulti_uniffi.so
 
   release:
-    needs: build
+    # android-uniffi is listed so the Android library artifact is guaranteed
+    # to be uploaded before this job downloads artifacts; without the edge,
+    # download-artifact could race and ship a release with no .so.
+    needs: [build, android-uniffi]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
+    # Publication is the one step that mints an attested, officially
+    # verifiable artifact, and the trigger is any `v*` tag push. The
+    # ref shape alone is not an authorization decision: a commit reachable
+    # only through a tag is never built or tested by ci.yml, which runs on
+    # push/pull_request to main only (audit run-2,
+    # `release-workflow.android-uniffi.tag-push-authorizes-release-without-source-gate`).
+    # Required reviewers are configured on this environment in the
+    # repository UI (Settings -> Environments -> release); a workflow file
+    # cannot express them.
+    environment:
+      name: release
     permissions:
       contents: write
       id-token: write
@@ -181,7 +195,7 @@ jobs:
 
       - name: Generate SHA256 checksums
         working-directory: dist
-        run: sha256sum ./*.tar.gz ./*.deb > SHA256SUMS.txt
+        run: sha256sum ./*.tar.gz ./*.deb ./*.so > SHA256SUMS.txt
 
       # SLSA build provenance attestation (Sigstore-signed, no new secret):
       # SHA256SUMS.txt alone is self-verifying — it ships in the same release
@@ -191,7 +205,7 @@ jobs:
       - name: Attest release artifacts
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: 'dist/*.tar.gz, dist/*.deb'
+          subject-path: 'dist/*.tar.gz, dist/*.deb, dist/*.so'
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
