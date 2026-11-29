@@ -15,14 +15,15 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use crate::proxy::replay::{BlackholeEjectionReason, replay_metrics};
 use crate::proxy::router::{
     DynStream, RouterConnectError, SHARED_FAILED_AUTH_LIMITER, TargetAddr, TunnelRouter,
-    TunnelSelector, connect_via_router, is_forbidden_destination_ip, is_valid_target_domain,
-    parse_domain_ip_literal,
+    TunnelSelector, connect_via_router_for_peer, is_forbidden_destination_ip,
+    is_valid_target_domain, parse_domain_ip_literal,
 };
 
 const MAX_HEADER_SIZE: usize = 16384;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// Idle bound for each read step while forwarding a proxied HTTP
-/// request/response: no byte may stall longer than this (audit run-1,
+/// Idle bound for each read *and write* step while forwarding a proxied
+/// HTTP request/response: no byte may stall longer than this (audit
+/// run-1,
 /// `src/proxy/http.rs:forward_upstream_response-unbounded-copy-no-timeout`).
 /// 30 s matches the header-read timeout.
 const FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,12 +34,30 @@ const FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// never-ending stream can no longer hold a listener permit forever.
 const MAX_FORWARD_BODY_BYTES: u64 = 1 << 30;
 
+/// Wrap one forward-path write in the idle bound: a peer that stops
+/// reading makes `write_all` stall, and the read-side idle bounds do not
+/// cover it, so without this the session — and the listener admission
+/// permit it holds — would be pinned forever (audit:
+/// `src/proxy/http.rs:copy_limited_idle-write-stall-no-session-deadline-holds-listener-permit`).
+/// The stall surfaces as an ordinary `TimedOut` I/O error through the
+/// existing failure path, so the session-end log still records it.
+async fn write_all_idle<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    buf: &[u8],
+    idle_timeout: Duration,
+) -> io::Result<()> {
+    tokio::time::timeout(idle_timeout, writer.write_all(buf))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "forward write idle timed out"))?
+}
+
 /// Copy from `reader` to `writer` until EOF or `limit` bytes, aborting
 /// when no byte arrives within `idle_timeout`. Each read is capped at
 /// the remaining limit, so a reader offering more than the limit (e.g.
 /// body bytes already buffered past a declared Content-Length) stops
 /// the copy at exactly `limit` instead of failing. Returns the bytes
-/// copied.
+/// copied. Writes are bounded by the same idle deadline, so a reader
+/// that stops draining cannot stall the copy.
 pub(crate) async fn copy_limited_idle<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,
@@ -75,10 +94,14 @@ pub(crate) async fn copy_limited_idle<R: AsyncRead + Unpin, W: AsyncWrite + Unpi
                 "forward copy read overran its buffer",
             ));
         };
-        writer.write_all(chunk).await?;
+        write_all_idle(writer, chunk, idle_timeout).await?;
         copied += n_u64;
     }
-    writer.flush().await?;
+    // The final flush can stall on a peer that stopped reading just like
+    // the writes, so it gets the same bound.
+    tokio::time::timeout(idle_timeout, writer.flush())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "forward flush idle timed out"))??;
     Ok(copied)
 }
 
@@ -378,7 +401,7 @@ async fn authenticate_http_client<S: AsyncRead + AsyncWrite + Unpin>(
         let resp = "HTTP/1.1 429 Too Many Requests\r\n\
                     Content-Length: 0\r\n\
                     Connection: close\r\n\r\n";
-        stream.write_all(resp.as_bytes()).await?;
+        write_all_idle(stream, resp.as_bytes(), FORWARD_IDLE_TIMEOUT).await?;
         stream.flush().await?;
         return Ok(None);
     }
@@ -392,16 +415,32 @@ async fn authenticate_http_client<S: AsyncRead + AsyncWrite + Unpin>(
                     Proxy-Authenticate: Basic realm=\"wpmulti\"\r\n\
                     Content-Length: 0\r\n\
                     Connection: close\r\n\r\n";
-        stream.write_all(resp.as_bytes()).await?;
+        write_all_idle(stream, resp.as_bytes(), FORWARD_IDLE_TIMEOUT).await?;
         stream.flush().await?;
         return Ok(None);
     };
     if let Some(ip) = peer_ip
         && presented
+        && !router.defers_credential_check(&selector)
     {
         SHARED_FAILED_AUTH_LIMITER.note_success(ip);
     }
     Ok(Some(selector))
+}
+
+/// What the listener knows about the client behind one forward-proxy
+/// request: the credentials it presented (re-verified against the
+/// resolved tunnel at selection time) and its source IP, so a
+/// selection-time credential rejection is charged to that source
+/// (audit run-2,
+/// `proxy.auth.per-tunnel-selection-check-unrate-limited`). Grouped
+/// into one value because the forward path already spends its argument
+/// budget on the request stream, the router, the selector, the target
+/// and the leftover bytes.
+#[derive(Clone, Copy)]
+struct ClientIdentity<'a> {
+    credentials: Option<(&'a str, &'a str)>,
+    peer_ip: Option<IpAddr>,
 }
 
 /// Core HTTP proxy connection handler with the peer IP for
@@ -443,6 +482,10 @@ where
     // 2. Validate Basic Authentication if required
     let credentials = extract_basic_auth_vec(&headers);
     let cred_refs = credentials.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
+    let client = ClientIdentity {
+        credentials: cred_refs,
+        peer_ip,
+    };
 
     let Some(selector) = authenticate_http_client(&mut stream, &router, cred_refs, peer_ip).await?
     else {
@@ -451,7 +494,7 @@ where
 
     // 3. Dispatch based on HTTP method and URI form
     if method.eq_ignore_ascii_case("CONNECT") {
-        handle_http_connect(stream, router, &selector, &uri, leftover, cred_refs).await
+        handle_http_connect(stream, router, &selector, &uri, leftover, client).await
     } else if uri
         .get(..7)
         .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
@@ -462,7 +505,7 @@ where
             version,
             headers,
         };
-        handle_http_forward(stream, router, &selector, req, leftover, cred_refs).await
+        handle_http_forward(stream, router, &selector, req, leftover, client).await
     } else if uri
         .get(..8)
         .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
@@ -501,7 +544,7 @@ async fn handle_http_connect<S: AsyncRead + AsyncWrite + Unpin>(
     selector: &TunnelSelector,
     authority: &str,
     leftover: Vec<u8>,
-    credentials: Option<(&str, &str)>,
+    client: ClientIdentity<'_>,
 ) -> io::Result<()> {
     let Some((host, port)) = parse_authority(authority) else {
         send_response(
@@ -518,7 +561,7 @@ async fn handle_http_connect<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     let (mut tunnel_stream, mut tunnel_id, target) =
-        resolve_and_connect_http_target(&mut stream, &router, selector, &host, port, credentials)
+        resolve_and_connect_http_target(&mut stream, &router, selector, &host, port, client)
             .await?;
 
     // Respond 200 Connection Established
@@ -548,7 +591,7 @@ async fn handle_http_connect<S: AsyncRead + AsyncWrite + Unpin>(
         &router,
         selector,
         &target,
-        credentials,
+        client.credentials,
         "HTTP",
         leftover,
     );
@@ -799,12 +842,12 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let chunk_size = u64::from_str_radix(size_hex, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
 
-        writer.write_all(&size_line).await?;
+        write_all_idle(writer, &size_line, FORWARD_IDLE_TIMEOUT).await?;
 
         if chunk_size == 0 {
             loop {
                 let trailer = read_crlf_line_timeout(&mut buf_reader, 8192).await?;
-                writer.write_all(&trailer).await?;
+                write_all_idle(writer, &trailer, FORWARD_IDLE_TIMEOUT).await?;
                 if trailer == b"\r\n" {
                     break;
                 }
@@ -851,7 +894,7 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 "missing CRLF after chunk payload",
             ));
         }
-        writer.write_all(&crlf).await?;
+        write_all_idle(writer, &crlf, FORWARD_IDLE_TIMEOUT).await?;
     }
 }
 
@@ -883,7 +926,7 @@ async fn forward_request_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if let Some(slice) = leftover.get(..from_leftover)
             && !slice.is_empty()
         {
-            upstream_write.write_all(slice).await?;
+            write_all_idle(upstream_write, slice, FORWARD_IDLE_TIMEOUT).await?;
         }
         let remaining = cl - from_leftover as u64;
         if remaining > 0 {
@@ -990,7 +1033,7 @@ async fn resolve_and_connect_http_target<S: AsyncWrite + Unpin>(
     selector: &TunnelSelector,
     host: &str,
     port: u16,
-    credentials: Option<(&str, &str)>,
+    client: ClientIdentity<'_>,
 ) -> io::Result<(DynStream, Option<String>, TargetAddr)> {
     let literal_ip = validate_target_host_before_routing(stream, host).await?;
     let target = literal_ip.map_or_else(
@@ -998,7 +1041,16 @@ async fn resolve_and_connect_http_target<S: AsyncWrite + Unpin>(
         |ip| TargetAddr::Ip(SocketAddr::new(ip, port)),
     );
 
-    match connect_via_router(router, selector, &target, credentials, None).await {
+    match connect_via_router_for_peer(
+        router,
+        selector,
+        &target,
+        client.credentials,
+        None,
+        client.peer_ip,
+    )
+    .await
+    {
         Ok((s, tunnel_id, _connect_trace)) => Ok((s, tunnel_id, target)),
         Err(RouterConnectError::SelectTunnel(e)) => {
             // Log exactly like the SOCKS5 path: docs §4 promises this
@@ -1280,7 +1332,7 @@ async fn forward_upstream_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 return Err(e);
             }
         };
-        client_write.write_all(&head).await?;
+        write_all_idle(&mut client_write, &head, FORWARD_IDLE_TIMEOUT).await?;
         if (100..200).contains(&status) {
             // Interim head: forward it and read the final head. Bytes
             // after an interim head cannot be a body, so any are a
@@ -1337,21 +1389,17 @@ async fn forward_upstream_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
 /// Log a fabricated forward-path session outcome through the
 /// session-end taxonomy and hand the result back. The forward path
-/// tracks no exact byte counts, so a success is logged as
-/// `Completed` (the response head arrived) and a failure as
-/// `Failed`.
+/// tracks no exact byte counts, so a success is logged as `Completed`
+/// (the response head arrived), an I/O failure as `Failed`, and a
+/// read/write that stalled past `FORWARD_IDLE_TIMEOUT` as `IdleTimeout`.
 fn log_forward_session_end(
     selector: &TunnelSelector,
     target: &TargetAddr,
     tunnel_id: Option<&str>,
     result: io::Result<(u64, u64)>,
+    kind: crate::proxy::CopyEndKind,
     started_at: std::time::Instant,
 ) -> io::Result<()> {
-    let kind = if result.is_ok() {
-        crate::proxy::CopyEndKind::Completed
-    } else {
-        crate::proxy::CopyEndKind::Failed
-    };
     let outcome = crate::proxy::ConnectSessionOutcome {
         result,
         kind,
@@ -1363,6 +1411,42 @@ fn log_forward_session_end(
     outcome.result.map(|_| ())
 }
 
+/// Log a tunnel-side failure to write or flush the forwarded request head
+/// as a failed forward session, and hand the error back to the listener.
+fn log_forward_head_failure(
+    selector: &TunnelSelector,
+    target: &TargetAddr,
+    tunnel_id: Option<&str>,
+    error: &io::Error,
+    started_at: std::time::Instant,
+) -> io::Result<()> {
+    log_forward_session_end(
+        selector,
+        target,
+        tunnel_id,
+        Err(io::Error::new(error.kind(), error.to_string())),
+        crate::proxy::CopyEndKind::Failed,
+        started_at,
+    )
+}
+
+/// Map a joined forward session to the byte-count/end-kind pair the
+/// session-end log expects. A `TimedOut` from the copies is the
+/// per-write/per-read idle bound firing, which the taxonomy reports as
+/// [`CopyEndKind::IdleTimeout`](crate::proxy::CopyEndKind::IdleTimeout)
+/// rather than as a failure.
+fn classify_forward_join(
+    result: io::Result<((), ())>,
+) -> (io::Result<(u64, u64)>, crate::proxy::CopyEndKind) {
+    match result {
+        Ok(_) => (Ok((1, 1)), crate::proxy::CopyEndKind::Completed),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            (Err(e), crate::proxy::CopyEndKind::IdleTimeout)
+        }
+        Err(e) => (Err(e), crate::proxy::CopyEndKind::Failed),
+    }
+}
+
 /// Executes RFC 9110 Forward Proxy request forwarding for absolute URIs.
 async fn handle_http_forward<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
@@ -1370,7 +1454,7 @@ async fn handle_http_forward<S: AsyncRead + AsyncWrite + Unpin>(
     selector: &TunnelSelector,
     req: ForwardRequest,
     leftover: Vec<u8>,
-    credentials: Option<(&str, &str)>,
+    client: ClientIdentity<'_>,
 ) -> io::Result<()> {
     let (host, port, path) = match parse_forward_uri(&req.uri) {
         Ok(parsed) => parsed,
@@ -1401,7 +1485,7 @@ async fn handle_http_forward<S: AsyncRead + AsyncWrite + Unpin>(
     };
 
     let (mut tunnel_stream, tunnel_id, target) =
-        resolve_and_connect_http_target(&mut stream, &router, selector, &host, port, credentials)
+        resolve_and_connect_http_target(&mut stream, &router, selector, &host, port, client)
             .await?;
     let session_start = std::time::Instant::now();
 
@@ -1422,7 +1506,8 @@ async fn handle_http_forward<S: AsyncRead + AsyncWrite + Unpin>(
     // succeeded; log it through the session-end taxonomy instead of
     // returning silently — otherwise the client's 502 leaves no
     // daemon-side trace (the listener only warns on timeouts).
-    if let Err(e) = tunnel_stream.write_all(req_buf.as_bytes()).await {
+    let head_write = write_all_idle(&mut tunnel_stream, req_buf.as_bytes(), FORWARD_IDLE_TIMEOUT);
+    if let Err(e) = head_write.await {
         let _ = send_response(
             &mut stream,
             "502 Bad Gateway",
@@ -1430,11 +1515,11 @@ async fn handle_http_forward<S: AsyncRead + AsyncWrite + Unpin>(
             b"Upstream Write Failed",
         )
         .await;
-        return log_forward_session_end(
+        return log_forward_head_failure(
             selector,
             &target,
             tunnel_id.as_deref(),
-            Err(io::Error::new(e.kind(), e.to_string())),
+            &e,
             session_start,
         );
     }
@@ -1446,11 +1531,11 @@ async fn handle_http_forward<S: AsyncRead + AsyncWrite + Unpin>(
             b"Upstream Flush Failed",
         )
         .await;
-        return log_forward_session_end(
+        return log_forward_head_failure(
             selector,
             &target,
             tunnel_id.as_deref(),
-            Err(io::Error::new(e.kind(), e.to_string())),
+            &e,
             session_start,
         );
     }
@@ -1467,17 +1552,19 @@ async fn handle_http_forward<S: AsyncRead + AsyncWrite + Unpin>(
     );
     let resp_fut = forward_upstream_response(upstream_read, client_write);
 
-    let join_result = tokio::try_join!(req_fut, resp_fut);
-    // A success here means a response head was read and the request
-    // head was written, so at least one byte flowed each way; exact
-    // counts are not tracked on the forward path, so the session-end
-    // log gets that lower bound and only warns on failure.
-    let session_result: io::Result<(u64, u64)> = join_result.map(|_| (1, 1));
+    // A success here means a response head was read and the request head
+    // was written, so at least one byte flowed each way; exact counts are
+    // not tracked on the forward path, so the session-end log gets that
+    // lower bound. A stalled read or write surfaces as an ordinary
+    // `TimedOut` error from the copies instead of a wall-clock cap that
+    // would truncate a slow but active transfer.
+    let (session_result, kind) = classify_forward_join(tokio::try_join!(req_fut, resp_fut));
     log_forward_session_end(
         selector,
         &target,
         tunnel_id.as_deref(),
         session_result,
+        kind,
         session_start,
     )?;
 
@@ -1497,9 +1584,9 @@ async fn send_response<W: AsyncWrite + Unpin>(
         content_type,
         body.len()
     );
-    writer.write_all(resp.as_bytes()).await?;
+    write_all_idle(writer, resp.as_bytes(), FORWARD_IDLE_TIMEOUT).await?;
     if !body.is_empty() {
-        writer.write_all(body).await?;
+        write_all_idle(writer, body, FORWARD_IDLE_TIMEOUT).await?;
     }
     writer.flush().await
 }

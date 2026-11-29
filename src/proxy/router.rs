@@ -505,12 +505,45 @@ fn log_terminal_connect_failure(
 ///
 /// `credentials` are forwarded to [`TunnelRouter::select_tunnel`] so a
 /// router can verify them against the tunnel it finally selects.
+///
+/// Peer-less variant of [`connect_via_router_for_peer`], kept for the
+/// in-process tests that drive the connect path without a TCP client.
+#[cfg(test)]
 pub(crate) async fn connect_via_router(
     router: &Arc<dyn TunnelRouter>,
     selector: &TunnelSelector,
     target: &TargetAddr,
     credentials: Option<(&str, &str)>,
     exclude_tunnel: Option<&str>,
+) -> Result<(DynStream, Option<String>, ConnectTrace), RouterConnectError> {
+    connect_via_router_for_peer(router, selector, target, credentials, exclude_tunnel, None).await
+}
+
+/// The client behind one connect attempt: the credential pair it
+/// presented and its source IP. Bundled because the connect path already
+/// spends its argument budget on the router, selector, target, exclusion
+/// and trace, and because a router that re-verifies the password at
+/// selection time needs both together to charge a rejected guess to the
+/// source (audit run-2,
+/// `proxy.auth.per-tunnel-selection-check-unrate-limited`).
+#[derive(Clone, Copy)]
+pub(crate) struct Caller<'a> {
+    pub credentials: Option<(&'a str, &'a str)>,
+    pub peer_ip: Option<IpAddr>,
+}
+
+/// [`connect_via_router`] with the client's source IP: a router that
+/// re-verifies the presented password at selection time charges a
+/// rejection to that IP, so the per-tunnel password cannot be guessed
+/// without limit (audit run-2,
+/// `proxy.auth.per-tunnel-selection-check-unrate-limited`).
+pub(crate) async fn connect_via_router_for_peer(
+    router: &Arc<dyn TunnelRouter>,
+    selector: &TunnelSelector,
+    target: &TargetAddr,
+    credentials: Option<(&str, &str)>,
+    exclude_tunnel: Option<&str>,
+    peer_ip: Option<IpAddr>,
 ) -> Result<(DynStream, Option<String>, ConnectTrace), RouterConnectError> {
     let started = Instant::now();
     let mut trace = ConnectTrace {
@@ -522,7 +555,10 @@ pub(crate) async fn connect_via_router(
         router,
         selector,
         target,
-        credentials,
+        Caller {
+            credentials,
+            peer_ip,
+        },
         exclude_tunnel,
         &mut trace,
     )
@@ -583,7 +619,7 @@ async fn preresolve_on_selected_live_tunnel(
     router: &Arc<dyn TunnelRouter>,
     selector: &TunnelSelector,
     target: &TargetAddr,
-    credentials: Option<(&str, &str)>,
+    caller: Caller<'_>,
     exclude_tunnel: Option<&str>,
     trace: &mut ConnectTrace,
 ) -> Result<(), RouterConnectError> {
@@ -591,7 +627,7 @@ async fn preresolve_on_selected_live_tunnel(
         return Ok(());
     };
     let selected = router
-        .select_tunnel(selector, credentials)
+        .select_tunnel_for_peer(selector, caller.credentials, caller.peer_ip)
         .await
         .map_err(RouterConnectError::SelectTunnel)?;
     let excluded = selected.tunnel_id() == exclude_tunnel;
@@ -663,22 +699,15 @@ async fn connect_via_router_inner(
     router: &Arc<dyn TunnelRouter>,
     selector: &TunnelSelector,
     target: &TargetAddr,
-    credentials: Option<(&str, &str)>,
+    caller: Caller<'_>,
     exclude_tunnel: Option<&str>,
     trace: &mut ConnectTrace,
 ) -> Result<(DynStream, Option<String>), RouterConnectError> {
     // Select the tunnel — and verify the caller's credentials against
     // it — BEFORE any DNS leaves the daemon; see
     // `preresolve_on_selected_live_tunnel` for why.
-    preresolve_on_selected_live_tunnel(
-        router,
-        selector,
-        target,
-        credentials,
-        exclude_tunnel,
-        trace,
-    )
-    .await?;
+    preresolve_on_selected_live_tunnel(router, selector, target, caller, exclude_tunnel, trace)
+        .await?;
 
     let max_attempts = if matches!(selector, TunnelSelector::ById(_)) {
         1
@@ -697,7 +726,10 @@ async fn connect_via_router_inner(
         }
         attempts_run += 1;
         trace.attempts = attempts_run;
-        let target_tunnel = match router.select_tunnel(selector, credentials).await {
+        let target_tunnel = match router
+            .select_tunnel_for_peer(selector, caller.credentials, caller.peer_ip)
+            .await
+        {
             Ok(t) => t,
             Err(e) => {
                 // A credential failure is terminal and must not be masked
@@ -743,7 +775,7 @@ async fn connect_via_router_inner(
                 router,
                 selector,
                 target,
-                credentials,
+                credentials: caller.credentials,
                 exclude_tunnel,
                 deadline: failover_deadline,
                 attempt,
@@ -2371,6 +2403,35 @@ pub trait TunnelRouter: Send + Sync {
         credentials: Option<(&'a str, &'a str)>,
     ) -> SelectTunnelFut<'a>;
 
+    /// [`select_tunnel`](Self::select_tunnel) with the client's source
+    /// IP, so a router that re-verifies the presented password against
+    /// the tunnel the selector resolved to can charge a rejected guess
+    /// to the shared failed-auth limiter (audit run-2,
+    /// `proxy.auth.per-tunnel-selection-check-unrate-limited`). Without
+    /// the IP the rejection is authoritative but unthrottled, and the
+    /// provisional auth-time success has already cleared the source's
+    /// record. The default ignores `peer_ip`: routers that do not
+    /// verify credentials at selection time have nothing to count.
+    fn select_tunnel_for_peer<'a>(
+        &'a self,
+        selector: &'a TunnelSelector,
+        credentials: Option<(&'a str, &'a str)>,
+        _peer_ip: Option<IpAddr>,
+    ) -> SelectTunnelFut<'a> {
+        self.select_tunnel(selector, credentials)
+    }
+
+    /// Whether the password check `authenticate` performed for
+    /// `selector` is only provisional, i.e. [`select_tunnel`](Self::select_tunnel)
+    /// verifies the password again against the tunnel the selector
+    /// finally resolves to. When true, a proxy handler must not clear
+    /// the source IP's failed-auth record on auth success: the
+    /// authoritative check has not run yet (audit run-2,
+    /// `proxy.auth.per-tunnel-selection-check-unrate-limited`).
+    fn defers_credential_check(&self, _selector: &TunnelSelector) -> bool {
+        false
+    }
+
     /// Record a blackhole session on `tunnel_id`: the client sent
     /// its request through this tunnel and received zero response
     /// bytes while the tunnel stayed silent. The router charges
@@ -2428,6 +2489,19 @@ impl<T: TunnelRouter + ?Sized> TunnelRouter for Arc<T> {
         credentials: Option<(&'a str, &'a str)>,
     ) -> Pin<Box<dyn Future<Output = io::Result<Arc<dyn ProxyTunnelTarget>>> + Send + 'a>> {
         (**self).select_tunnel(selector, credentials)
+    }
+
+    fn select_tunnel_for_peer<'a>(
+        &'a self,
+        selector: &'a TunnelSelector,
+        credentials: Option<(&'a str, &'a str)>,
+        peer_ip: Option<IpAddr>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Arc<dyn ProxyTunnelTarget>>> + Send + 'a>> {
+        (**self).select_tunnel_for_peer(selector, credentials, peer_ip)
+    }
+
+    fn defers_credential_check(&self, selector: &TunnelSelector) -> bool {
+        (**self).defers_credential_check(selector)
     }
 
     fn record_tunnel_blackhole(&self, tunnel_id: &str) {
@@ -2721,6 +2795,15 @@ impl AuthChecker<'_> {
         &self,
         credentials: Option<(&str, &str)>,
     ) -> Result<TunnelSelector, ProxyAuthError> {
+        // `AuthMode::None` verifies no password, so `allow_anonymous =
+        // false` cannot be honoured by rejecting presented credentials:
+        // there is nothing to check them against, and any made-up
+        // username/password pair was admitted. The knob can only mean
+        // "this listener serves nobody", the fail-closed reading (audit
+        // run-2, `proxy.auth.auth-mode-none-allow-anonymous-false-fail-open`).
+        if self.auth_mode == AuthMode::None && !self.allow_anonymous {
+            return Err(ProxyAuthError::AuthRequired);
+        }
         match self.auth_mode {
             AuthMode::None => match credentials {
                 Some((user, _pass)) => Ok(TunnelSelector::parse(user)),

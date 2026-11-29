@@ -4517,6 +4517,48 @@ async fn perform_socks5_greeting_and_auth(
     (chosen_method, auth_status)
 }
 
+/// Regression (audit run-2,
+/// `proxy.auth.auth-mode-none-allow-anonymous-false-fail-open`):
+/// `auth_mode = "none"` verifies no password at all, so
+/// `allow_anonymous = false` used to admit any client that sent an
+/// arbitrary credential pair while rejecting a truly anonymous one —
+/// the knob could not close the listener, and the config load accepted
+/// the combination. It now means "serve nobody", the fail-closed
+/// reading of a listener with neither a password nor anonymous access.
+#[test]
+fn test_auth_mode_none_with_anonymous_disallowed_refuses_every_client() {
+    use crate::proxy::router::AuthChecker;
+
+    let no_password: Option<String> = None;
+    let no_overrides = RwLock::new(HashMap::new());
+
+    let closed = AuthChecker {
+        auth_mode: AuthMode::None,
+        global_password: &no_password,
+        per_tunnel_passwords: &no_overrides,
+        allow_anonymous: false,
+        none_without_credentials_ok: false,
+    };
+    assert_eq!(closed.authenticate(None), Err(ProxyAuthError::AuthRequired));
+    assert_eq!(
+        closed.authenticate(Some(("auto", "made-up"))),
+        Err(ProxyAuthError::AuthRequired),
+        "an arbitrary credential pair must not open a 'none' listener"
+    );
+
+    // With anonymous access allowed the mode keeps its documented
+    // meaning: nothing is verified and the username alone selects.
+    let open = AuthChecker {
+        allow_anonymous: true,
+        ..closed
+    };
+    assert_eq!(open.authenticate(None), Ok(TunnelSelector::DefaultPool));
+    assert_eq!(
+        open.authenticate(Some(("auto", "made-up"))),
+        Ok(TunnelSelector::ByKeyword(PoolKeyword::Auto))
+    );
+}
+
 #[tokio::test]
 async fn test_socks5_prefers_user_pass_over_no_auth_when_anonymous_allowed() {
     let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4958,6 +5000,66 @@ async fn test_copy_limited_idle_enforces_size_and_idle() {
         .await
         .unwrap();
     assert_eq!((n, out), (3, b"abc".to_vec()));
+}
+
+#[tokio::test]
+async fn test_copy_limited_idle_bounds_write_stall() {
+    // A peer that stops reading stalls `write_all` inside the forward
+    // copies, and the read-side idle bound never covers it: without a
+    // write bound the copy hangs and the listener keeps the admission
+    // permit it holds forever (audit:
+    // `src/proxy/http.rs:copy_limited_idle-write-stall-no-session-deadline-holds-listener-permit`).
+    let idle = Duration::from_millis(200);
+
+    // Sink never drained: the stalled write, not the endless read, must
+    // end the copy with an ordinary `TimedOut` I/O error.
+    let (_sink_reader, mut stalled) = tokio::io::duplex(1);
+    let mut endless = tokio::io::repeat(b'x');
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        copy_limited_idle(&mut endless, &mut stalled, u64::MAX, idle),
+    )
+    .await
+    .expect("a write-stalled copy must return, not hang")
+    .expect_err("a write-stalled copy must time out");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        started.elapsed() >= idle,
+        "the idle bound, not an early error, must end the copy"
+    );
+
+    // Progress, not wall clock, is the bound: a slow writer that keeps
+    // draining must never truncate the copy, however long the whole
+    // transfer takes. The drain sleeps between reads, so the copy runs
+    // for well over `idle` while every single write stays under it.
+    const PROGRESS_BYTES: usize = 256 * 1024;
+    let (mut draining, mut sink) = tokio::io::duplex(4096);
+    let drain = tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = draining.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let mut source = std::io::Cursor::new(vec![b'z'; PROGRESS_BYTES]);
+    let progress_started = std::time::Instant::now();
+    let n = tokio::time::timeout(
+        Duration::from_secs(30),
+        copy_limited_idle(&mut source, &mut sink, u64::MAX, idle),
+    )
+    .await
+    .expect("a progressing copy must not hit the write bound")
+    .expect("a progressing copy must not be truncated");
+    assert_eq!(n, PROGRESS_BYTES as u64);
+    assert!(
+        progress_started.elapsed() > idle,
+        "an active copy must be bounded by progress, not by a wall clock"
+    );
+    drop(sink);
+    drain.await.unwrap();
 }
 
 #[test]
@@ -6562,7 +6664,7 @@ const REPLAY_DECISION_FIELDS: &[&str] = &[
 fn request_id_in_line(line: &str) -> Option<u64> {
     let rest = line.split("request_id=").nth(1)?;
     rest.chars()
-        .take_while(|c| c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect::<String>()
         .parse()
         .ok()

@@ -15,7 +15,7 @@ use crate::proxy::replay::{BlackholeEjectionReason, replay_metrics};
 use crate::proxy::router::{
     ConnectTrace, DynStream, ProxyTunnelTarget, ProxyUdpSocket, RouterConnectError,
     SHARED_FAILED_AUTH_LIMITER, TargetAddr, TunnelRouter, TunnelSelector, bound_candidate_addrs,
-    connect_via_router, is_forbidden_destination_ip, is_valid_target_domain,
+    connect_via_router_for_peer, is_forbidden_destination_ip, is_valid_target_domain,
     parse_domain_ip_literal, resolve_and_validate_domain, send_udp_to_validated_addrs,
 };
 
@@ -351,7 +351,13 @@ async fn negotiate_socks5_auth<S: AsyncRead + AsyncWrite + Unpin>(
 
     match router.authenticate(Some((&username, &password))) {
         Ok(sel) => {
-            if let Some(ip) = peer_ip {
+            // A provisional acceptance must not clear the source IP's
+            // record: the authoritative per-tunnel check, which can still
+            // reject these credentials, runs at selection time (audit
+            // run-2, `proxy.auth.per-tunnel-selection-check-unrate-limited`).
+            if let Some(ip) = peer_ip
+                && !router.defers_credential_check(&sel)
+            {
                 SHARED_FAILED_AUTH_LIMITER.note_success(ip);
             }
             stream.write_all(&[RFC1929_VERSION, 0x00]).await?;
@@ -487,7 +493,7 @@ where
                     "CONNECT target port cannot be 0",
                 ));
             }
-            handle_connect(stream, router, &selector, target, cred_refs).await
+            handle_connect(stream, router, &selector, target, cred_refs, peer_ip).await
         }
         CMD_UDP_ASSOCIATE => {
             let initial_client = match target {
@@ -545,6 +551,7 @@ async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin>(
     selector: &TunnelSelector,
     target: TargetAddr,
     credentials: Option<(&str, &str)>,
+    peer_ip: Option<IpAddr>,
 ) -> io::Result<()> {
     let dummy_addr = SocketAddr::from(([0, 0, 0, 0], 0));
 
@@ -559,7 +566,9 @@ async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin>(
     }
 
     let (tunnel_stream, mut tunnel_id, _connect_trace): (DynStream, Option<String>, ConnectTrace) =
-        match connect_via_router(&router, selector, &target, credentials, None).await {
+        match connect_via_router_for_peer(&router, selector, &target, credentials, None, peer_ip)
+            .await
+        {
             Ok(s) => s,
             Err(RouterConnectError::SelectTunnel(e)) => {
                 tracing::warn!("Failed to select tunnel for {:?}: {}", selector, e);
@@ -686,8 +695,13 @@ async fn handle_udp_associate<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     let dummy_addr = SocketAddr::from(([0, 0, 0, 0], 0));
 
-    // Resolve tunnel
-    let target_tunnel = match router.select_tunnel(req.selector, req.credentials).await {
+    // Resolve tunnel; the peer IP makes a selection-time credential
+    // rejection count against that source (audit run-2,
+    // `proxy.auth.per-tunnel-selection-check-unrate-limited`).
+    let target_tunnel = match router
+        .select_tunnel_for_peer(req.selector, req.credentials, req.peer_ip)
+        .await
+    {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!("Failed to select tunnel for {:?}: {}", req.selector, e);

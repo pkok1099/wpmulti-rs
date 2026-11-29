@@ -21,7 +21,9 @@ use crate::core::health::HealthStatus;
 use crate::core::lifecycle::{GuardedTunnelTarget, LifecycleController, handshake_is_fresh};
 use crate::core::registry::{TunnelEntry, TunnelRegistry};
 use crate::core::selection::{WarmList, dormant_jitter_ms, score_entry};
-use crate::proxy::router::{AuthChecker, constant_time_eq_str, credentials_match};
+use crate::proxy::router::{
+    AuthChecker, SHARED_FAILED_AUTH_LIMITER, constant_time_eq_str, credentials_match,
+};
 use crate::proxy::{
     DynStream, PoolKeyword, ProxyAuthError, ProxyTunnelTarget, ProxyUdpSocket, TunnelRouter,
     TunnelSelector,
@@ -66,6 +68,19 @@ impl MultiTenantRouter {
             TunnelPoolSelection::All => None,
             TunnelPoolSelection::Selected(list) => Some(list.as_slice().into()),
         };
+
+        if settings.auth_mode == AuthMode::None && !settings.allow_anonymous {
+            // Accepted at config load (it is the documented default for a
+            // listener that sets neither knob) but it cannot authenticate
+            // anyone: say so once per listener start instead of leaving
+            // the operator with a listener that refuses every client
+            // (audit run-2,
+            // `proxy.auth.auth-mode-none-allow-anonymous-false-fail-open`).
+            tracing::warn!(
+                "shared_listener '{}': auth_mode = 'none' with allow_anonymous = false refuses every client; set allow_anonymous = true for an open listener, or auth_mode = 'global' / 'per_tunnel'",
+                settings.name
+            );
+        }
 
         Arc::new(Self {
             lifecycle,
@@ -841,10 +856,27 @@ impl TunnelRouter for MultiTenantRouter {
         .authenticate(credentials)
     }
 
+    /// Per-tunnel mode defers the authoritative password check for every
+    /// selector that does not name a tunnel: the auth-time check can only
+    /// compare against the global password, while the resolved tunnel's
+    /// own override password is enforced in `select_tunnel_for_peer`.
+    fn defers_credential_check(&self, selector: &TunnelSelector) -> bool {
+        self.auth_mode == AuthMode::PerTunnel && !matches!(selector, TunnelSelector::ById(_))
+    }
+
     fn select_tunnel<'a>(
         &'a self,
         selector: &'a TunnelSelector,
         credentials: Option<(&'a str, &'a str)>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Arc<dyn ProxyTunnelTarget>>> + Send + 'a>> {
+        self.select_tunnel_for_peer(selector, credentials, None)
+    }
+
+    fn select_tunnel_for_peer<'a>(
+        &'a self,
+        selector: &'a TunnelSelector,
+        credentials: Option<(&'a str, &'a str)>,
+        peer_ip: Option<IpAddr>,
     ) -> Pin<Box<dyn Future<Output = io::Result<Arc<dyn ProxyTunnelTarget>>> + Send + 'a>> {
         Box::pin(async move {
             let allowed_guard = self.allowed_tunnels.read().clone();
@@ -892,6 +924,20 @@ impl TunnelRouter for MultiTenantRouter {
                     .verify_chosen_tunnel_password(&target_id, credentials)
                     .is_err()
                 {
+                    // This rejection is a real wrong-password verdict, so it
+                    // must count against the source IP exactly like an
+                    // auth-time failure: the auth-time success was only
+                    // provisional for this selector (no `note_success`), and
+                    // without this record the per-tunnel password is
+                    // brute-forceable with unlimited, self-resetting guesses
+                    // (audit run-2,
+                    // `proxy.auth.per-tunnel-selection-check-unrate-limited`).
+                    // Only a presented credential is a guess; `None` keeps
+                    // the limiter's "anonymous requests are not counted"
+                    // rule.
+                    if let (Some(ip), Some(_)) = (peer_ip, credentials) {
+                        SHARED_FAILED_AUTH_LIMITER.note_failure(ip);
+                    }
                     // The trial slot was claimed during selection
                     // (`resolve_selector`); this path returns before any
                     // `GuardedTunnelTarget` exists, so release the slot
@@ -909,6 +955,16 @@ impl TunnelRouter for MultiTenantRouter {
                         io::ErrorKind::PermissionDenied,
                         "invalid proxy credentials for the selected tunnel",
                     ));
+                }
+
+                if let (Some(ip), Some(_)) = (peer_ip, credentials) {
+                    // The authoritative check passed, so this is the verdict a
+                    // correct password earns: clear the source's record here,
+                    // because the provisional auth-time success deliberately
+                    // does not (see `defers_credential_check`). Without it a
+                    // peer behind NAT could never recover from five failures
+                    // accumulated by other clients on the same address.
+                    SHARED_FAILED_AUTH_LIMITER.note_success(ip);
                 }
 
                 match self.lifecycle.get_or_activate(&target_id).await {
