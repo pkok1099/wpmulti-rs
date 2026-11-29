@@ -1091,7 +1091,7 @@ impl TunnelManager {
         let existing_ids = self.registry.all_ids();
         for id in existing_ids {
             if !incoming_ids.contains(&id) {
-                if self.listeners.is_started() {
+                if self.listeners.is_started() || self.listeners.needs_start() {
                     self.listeners.stop_dedicated_for_tunnel(&id).await;
                 }
                 let _ = self.lifecycle.close_tunnel(&id).await;
@@ -1122,8 +1122,12 @@ impl TunnelManager {
                 }
                 let entry = self.registry.register(new_entry)?;
 
+                // `needs_start` means an earlier start failed and bound
+                // nothing but is safe to retry: the reload must still
+                // bind this tunnel's dedicated listener, not skip it as
+                // it would for a supervisor that was never started.
                 if cfg_snapshot.per_tunnel.enabled
-                    && self.listeners.is_started()
+                    && (self.listeners.is_started() || self.listeners.needs_start())
                     && let Err(e) = self
                         .listeners
                         .start_dedicated_for_tunnel(
@@ -1143,7 +1147,7 @@ impl TunnelManager {
                 }
 
                 if mode == LifecycleMode::Eager
-                    && self.listeners.is_started()
+                    && (self.listeners.is_started() || self.listeners.needs_start())
                     && let Err(e) = self.lifecycle.activate_tunnel(&new_id).await
                 {
                     tracing::warn!(

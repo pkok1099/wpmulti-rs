@@ -1076,6 +1076,105 @@ async fn test_apply_runtime_config_recovers_listeners_after_failed_rebind() {
     manager.stop().await.expect("stop manager");
 }
 
+#[tokio::test]
+async fn test_reload_adds_dedicated_listener_after_failed_start() {
+    // Audit run-2, issue 2: a failed start leaves the supervisor with
+    // `started == false` but `needs_start == true` (asked to run, safe to
+    // retry). A reload that adds a tunnel must still bind that tunnel's
+    // dedicated listener instead of treating the supervisor as "never
+    // started" and waiting for a restart or a config apply.
+    // Keep every probe listener alive until all three ports are read so
+    // the kernel cannot hand the same ephemeral port out twice.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupied");
+    let port_shared = occupied.local_addr().expect("local addr").port();
+    let temp_dedicated = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let port_dedicated = temp_dedicated.local_addr().expect("local addr").port();
+    let temp_new = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let port_new = temp_new.local_addr().expect("local addr").port();
+    drop(temp_dedicated);
+    drop(temp_new);
+
+    let mut config = MainConfig::default();
+    config.per_tunnel.enabled = true;
+    config.per_tunnel.base_socks5_port = Some(port_dedicated);
+    config.per_tunnel.base_http_port = None;
+    // The tunnel the reload adds gets its own dedicated port. Reusing the
+    // base port here would race the failed start's rollback, which aborts
+    // its listeners without waiting for their sockets to close.
+    config.per_tunnel.overrides.insert(
+        "wgcf-reload-02".to_string(),
+        TunnelPortOverride {
+            socks5_port: Some(port_new),
+            http_port: None,
+            password: None,
+        },
+    );
+    config.shared_listeners = vec![SharedListenerSettings {
+        name: "s5".to_string(),
+        listener_type: ListenerType::Socks5,
+        bind: SocketAddr::new("127.0.0.1".parse().expect("loopback"), port_shared),
+        auth_mode: AuthMode::None,
+        global_password: None,
+        default_strategy: PoolStrategy::RoundRobin,
+        allow_anonymous: true,
+        pool: TunnelPoolSelection::All,
+        ip_mode: None,
+    }];
+    let manager =
+        TunnelManager::new(config, vec![make_test_tunnel_config("wgcf-reload-01")]).unwrap();
+    // The shared listener's port is held for the whole boot, so the start
+    // binds the dedicated set on the base port and then fails on the
+    // shared listener, rolling that dedicated set back.
+    manager
+        .start()
+        .await
+        .expect_err("start must fail while the shared port is held");
+    assert!(
+        !manager.listeners().is_started(),
+        "a failed start must report the listener set as down"
+    );
+    assert!(
+        manager.listeners().needs_start(),
+        "a failed start must stay pending, not latch the supervisor stopped"
+    );
+    assert!(
+        manager.listeners().list_listeners().is_empty(),
+        "a failed start leaves no listener bound"
+    );
+
+    drop(occupied);
+
+    let report = manager
+        .reload_with_tunnels(vec![
+            make_test_tunnel_config("wgcf-reload-01"),
+            make_test_tunnel_config("wgcf-reload-02"),
+        ])
+        .await
+        .expect("reload");
+    assert_eq!(report.added, 1);
+
+    let dedicated = manager
+        .listeners()
+        .list_listeners()
+        .into_iter()
+        .find(|l| !l.is_shared && l.tunnel_id.as_deref() == Some("wgcf-reload-02"))
+        .expect("reload must bind the new tunnel's dedicated listener");
+    assert_eq!(dedicated.listener_type, ListenerType::Socks5);
+    assert_eq!(
+        dedicated.address.port(),
+        port_new,
+        "the reloaded dedicated listener must bind the tunnel's configured port"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(dedicated.address)
+            .await
+            .is_ok(),
+        "the reloaded dedicated listener must accept connections"
+    );
+
+    manager.stop().await.expect("stop manager");
+}
+
 // =============================================================================
 // 7. Metered Stream and Traffic Statistics Verification
 // =============================================================================
