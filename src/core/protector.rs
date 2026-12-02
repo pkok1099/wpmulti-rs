@@ -7,7 +7,10 @@
 //! [`SocketProtector`] trait; the UniFFI crate bridges it to Kotlin.
 
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd};
+#[cfg(windows)]
+use std::os::windows::io::{AsSocket, AsRawSocket};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -74,7 +77,28 @@ impl UdpTransportFactory for ProtectedUdpFactory {
     ) -> io::Result<(Self::Send, Self::Recv)> {
         let (send, recv) = self.inner.bind(params).await?;
         if let Some(protector) = &self.protector {
-            let fd = send.as_fd().as_raw_fd();
+            let fd: i32 = {
+                #[cfg(unix)]
+                {
+                    send.as_fd().as_raw_fd()
+                }
+                #[cfg(windows)]
+                {
+                    // A Windows socket is a `SOCKET` (u64). The socket
+                    // protector is Android-only, so on Windows this
+                    // branch is never reached (the factory is built
+                    // `unprotected()`); the cast only makes it
+                    // type-check.
+                    send.as_socket().as_raw_socket() as i32
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "socket protector is not supported on this platform",
+                    ));
+                }
+            };
             // The protector is a Kotlin callback (`VpnService.protect`)
             // reached through UniFFI: a Kotlin exception surfaces here
             // as a Rust panic (the callback has no error return), and

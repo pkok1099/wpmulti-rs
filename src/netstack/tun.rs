@@ -59,6 +59,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -886,6 +887,7 @@ impl TunEndpoint {
     /// # Errors
     ///
     /// Returns the OS error when the fd cannot be duplicated.
+    #[cfg(unix)]
     pub fn from_owned_fd(fd: OwnedFd, mtu: u16) -> io::Result<Arc<Self>> {
         let std_file = std::fs::File::from(fd);
         let read_file = std_file.try_clone()?;
