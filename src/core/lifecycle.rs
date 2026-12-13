@@ -1470,6 +1470,13 @@ impl LifecycleController {
         let (bridge, bridge_tx, bridge_rx) = VirtualTunBridge::new(mtu, DEFAULT_CHANNEL_CAPACITY);
         let builder = DeviceBuilder::new()
             .with_default_udp()
+            // Request larger kernel UDP buffers than the OS default
+            // (often ~208 KiB) so decrypt/reactor scheduling bursts
+            // drop fewer datagrams before gotatun reads them. The
+            // kernel may cap these at net.core.rmem_max/wmem_max;
+            // gotatun logs and continues if the setsockopt fails.
+            .udp_recv_buffer_size(2 * 1024 * 1024)
+            .udp_send_buffer_size(1024 * 1024)
             .with_ip_pair(bridge_tx, bridge_rx);
         let device = Self::finish_device_build(
             builder,

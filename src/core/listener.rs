@@ -21,7 +21,9 @@ use crate::core::CoreError;
 use crate::core::lifecycle::LifecycleController;
 use crate::core::registry::TunnelRegistry;
 use crate::core::router::{DedicatedTunnelRouter, MultiTenantRouter};
-use crate::proxy::{TunnelRouter, handle_http_with_peer, handle_socks5_with_addrs};
+use crate::proxy::{
+    TunnelRouter, handle_http_with_peer, handle_socks5_with_addrs, set_client_nodelay,
+};
 
 /// Diagnostic metadata for an active TCP listener.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1072,6 +1074,7 @@ async fn run_listener_loop(
             res = listener.accept() => {
                 match res {
                     Ok((stream, peer_addr)) => {
+                        set_client_nodelay(&stream, peer_addr);
                         // Audit run-3, #5: over-cap source IPs are closed
                         // without spawning a session, so both permits
                         // return to the pool here and a greedy IP cannot

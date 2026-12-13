@@ -27,9 +27,19 @@ use crate::netstack::bridge::{BridgeCounters, VirtualTunBridge};
 use crate::netstack::dns::{DnsLruCache, InTunnelDnsResolver};
 use crate::netstack::stream::{VirtualTcpStream, VirtualUdpSocket, to_smoltcp_endpoint};
 
-/// Default TCP socket receive buffer size (64 KiB).
-pub const TCP_RX_BUF_SIZE: usize = 65536;
-/// Default TCP socket transmit buffer size (64 KiB).
+/// TCP socket receive buffer size (256 KiB).
+///
+/// smoltcp derives the advertised window scale from this buffer
+/// (`rx_cap_log2 - 16`), so the previous 64 KiB meant scale 0 and a
+/// hard 64 KiB/RTT throughput ceiling per connection. Measured on
+/// Colab (2 vCPU): tunnel throughput 0.8-1.83 MBps at only ~9-17%
+/// of one daemon core while direct reached 31 MBps — a window/
+/// latency ceiling, not CPU. 256 KiB gives scale 2 and a 256 KiB
+/// advertised window. Cost: the buffer is allocated per connection.
+pub const TCP_RX_BUF_SIZE: usize = 256 * 1024;
+/// TCP socket transmit buffer size (64 KiB). Kept smaller than RX:
+/// download dominates the measured workload, and TX only bounds how
+/// much upload is queued ahead of the peer's advertised window.
 pub const TCP_TX_BUF_SIZE: usize = 65536;
 /// Default UDP socket packet queue capacity (16 datagrams).
 pub const UDP_PACKET_QUEUE_CAPACITY: usize = 16;

@@ -7835,3 +7835,39 @@ async fn test_http_auth_rate_limited_after_repeated_failures() {
         "correct password from another source must succeed"
     );
 }
+
+#[test]
+fn activity_notifier_throttles_bulk_but_not_partial_chunks() {
+    use crate::proxy::{ACTIVITY_NOTIFY_INTERVAL, ActivityNotifier, RELAY_BUF_SIZE};
+
+    let (tx, rx) = tokio::sync::watch::channel(0u64);
+    let mut notifier = ActivityNotifier::new(tx);
+    let t0 = std::time::Instant::now();
+
+    // First full-buffer chunk notifies.
+    notifier.notify_at(RELAY_BUF_SIZE, t0);
+    assert_eq!(*rx.borrow(), 1);
+    // Bulk chunks inside the interval are suppressed.
+    notifier.notify_at(RELAY_BUF_SIZE, t0 + Duration::from_millis(50));
+    assert_eq!(*rx.borrow(), 1);
+    // A partial chunk (e.g. a split GET header) always notifies, so
+    // silence-replay arming is never suppressed.
+    notifier.notify_at(128, t0 + Duration::from_millis(60));
+    assert_eq!(*rx.borrow(), 2);
+    // A bulk chunk after the interval notifies again.
+    notifier.notify_at(
+        RELAY_BUF_SIZE,
+        t0 + Duration::from_millis(60) + ACTIVITY_NOTIFY_INTERVAL,
+    );
+    assert_eq!(*rx.borrow(), 3);
+}
+
+#[tokio::test]
+async fn set_client_nodelay_enables_tcp_nodelay() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _client = TcpStream::connect(addr).await.unwrap();
+    let (stream, peer) = listener.accept().await.unwrap();
+    crate::proxy::set_client_nodelay(&stream, peer);
+    assert!(stream.nodelay().unwrap());
+}

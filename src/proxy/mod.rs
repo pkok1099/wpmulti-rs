@@ -8,6 +8,7 @@ pub mod socks5;
 pub mod tests;
 
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -63,6 +64,72 @@ static SHARED_PROXY_CONN_SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
 /// listener permit and its tunnel's `active_conns` forever, so the
 /// tunnel can never go idle either.
 pub(crate) const CONNECT_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
+
+/// Relay read buffer size per direction (64 KiB, matching the
+/// smoltcp TX buffer and a quarter of the RX window). The previous
+/// 8 KiB forced a read/write/watch-notify cycle every 8 KiB even
+/// when a full window was already buffered.
+pub(crate) const RELAY_BUF_SIZE: usize = 64 * 1024;
+
+/// Minimum spacing between activity notifications for full-buffer
+/// (bulk) chunks; see [`ActivityNotifier`].
+pub(crate) const ACTIVITY_NOTIFY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Throttled sender for a session's activity watch channel.
+///
+/// The epoch loop wakes on every notification to reset the
+/// [`CONNECT_IDLE_TIMEOUT`] watchdog (5 minutes) and to check
+/// whether the buffered prefix now holds a complete eligible GET
+/// header for the silence replay. Notifying per chunk made bulk
+/// transfers wake that loop thousands of times per second for a
+/// watchdog with minute granularity. Full-buffer chunks — the bulk
+/// case — therefore notify at most once per
+/// [`ACTIVITY_NOTIFY_INTERVAL`], which keeps the watchdog honest
+/// (it can fire at most one interval early after flow stops).
+/// Partial chunks always notify immediately: a GET header split
+/// across small chunks followed by silence must still arm the
+/// silence replay, and a suppressed trailing notification would
+/// never arrive. Each direction owns its own notifier, so a
+/// session notifies at most ~2x per interval in total.
+pub(crate) struct ActivityNotifier {
+    sender: tokio::sync::watch::Sender<u64>,
+    last_notified: Option<Instant>,
+}
+
+impl ActivityNotifier {
+    pub(crate) const fn new(sender: tokio::sync::watch::Sender<u64>) -> Self {
+        Self {
+            sender,
+            last_notified: None,
+        }
+    }
+
+    /// Record one forwarded chunk of `chunk_len` bytes.
+    pub(crate) fn notify(&mut self, chunk_len: usize) {
+        self.notify_at(chunk_len, Instant::now());
+    }
+
+    fn notify_at(&mut self, chunk_len: usize, now: Instant) {
+        let due = chunk_len < RELAY_BUF_SIZE
+            || self
+                .last_notified
+                .is_none_or(|last| now.duration_since(last) >= ACTIVITY_NOTIFY_INTERVAL);
+        if due {
+            self.sender.send_modify(|count| *count += 1);
+            self.last_notified = Some(now);
+        }
+    }
+}
+
+/// Disable Nagle on an accepted client socket: relayed chunks are
+/// already complete reads, so coalescing only adds latency to
+/// small responses. Failure is non-fatal (the socket still works,
+/// just with Nagle on), so it is logged at debug and ignored.
+pub(crate) fn set_client_nodelay(stream: &tokio::net::TcpStream, peer_addr: SocketAddr) {
+    if let Err(e) = stream.set_nodelay(true) {
+        tracing::debug!("failed to set TCP_NODELAY for {peer_addr}: {e}");
+    }
+}
 
 /// Silence after the client has sent its request after which a
 /// client half-close is read as the client giving up on a silent
@@ -1006,7 +1073,7 @@ impl RetryCopy {
         let mut a_to_b = Box::pin(copy_direction_retry(
             a_read,
             b_write,
-            activity_tx.clone(),
+            ActivityNotifier::new(activity_tx.clone()),
             Arc::clone(&client_bytes),
             capture,
             true,
@@ -1021,7 +1088,7 @@ impl RetryCopy {
                 client_write: a_write,
                 primary_read: b_read,
                 secondary_rx,
-                activity: activity_tx,
+                activity: ActivityNotifier::new(activity_tx),
                 tunnel_bytes: Arc::clone(&tunnel_bytes),
                 client_bytes: Arc::clone(&client_bytes),
                 shared: Arc::clone(&self.silence.shared),
@@ -1442,9 +1509,10 @@ where
     }
 }
 
-/// Copy one direction until EOF or an I/O error, bumping `activity`
-/// after every forwarded chunk so the session-wide idle watchdog sees
-/// it, and adding the chunk to the shared `forwarded` counter so the
+/// Copy one direction until EOF or an I/O error, reporting forwarded
+/// chunks to `activity` (throttled for bulk flow, see
+/// [`ActivityNotifier`]) so the session-wide idle watchdog sees
+/// them, and adding the chunk to the shared `forwarded` counter so the
 /// caller can read the byte totals even when the session ends on the
 /// idle timeout. It also captures the forwarded bytes into `prefix`
 /// (so they can be replayed on a fresh tunnel) and half-closes the
@@ -1457,7 +1525,7 @@ where
 async fn copy_direction_retry<R, W>(
     mut read: R,
     mut write: W,
-    activity: tokio::sync::watch::Sender<u64>,
+    mut activity: ActivityNotifier,
     forwarded: Arc<AtomicU64>,
     prefix: Option<Arc<RetryPrefix>>,
     shutdown_on_eof: bool,
@@ -1466,9 +1534,10 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    // Heap buffer: an 8 KiB stack buffer would push this future (and
-    // every caller awaiting it) past the large-future threshold.
-    let mut buf = Box::new([0u8; 8192]);
+    // Heap buffer: a RELAY_BUF_SIZE stack buffer would push this
+    // future (and every caller awaiting it) past the large-future
+    // threshold.
+    let mut buf = vec![0u8; RELAY_BUF_SIZE].into_boxed_slice();
     loop {
         let n = read.read(&mut buf[..]).await?;
         if n == 0 {
@@ -1488,7 +1557,7 @@ where
         }
         write.write_all(chunk).await?;
         forwarded.fetch_add(n as u64, Ordering::Relaxed);
-        activity.send_modify(|count| *count += 1);
+        activity.notify(n);
     }
 }
 
@@ -1510,6 +1579,7 @@ pub async fn run_socks5_listener(
                 continue;
             }
         };
+        set_client_nodelay(&stream, peer_addr);
         let Ok(permit) = Arc::clone(&SHARED_PROXY_CONN_SEM).acquire_owned().await else {
             break;
         };
@@ -1545,6 +1615,7 @@ pub async fn run_http_listener(
                 continue;
             }
         };
+        set_client_nodelay(&stream, peer_addr);
         let Ok(permit) = Arc::clone(&SHARED_PROXY_CONN_SEM).acquire_owned().await else {
             break;
         };

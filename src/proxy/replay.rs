@@ -34,6 +34,7 @@ use super::router::{
     DialStages, DynStream, RouterConnectError, TargetAddr, TunnelRouter, TunnelSelector,
     connect_direct,
 };
+use super::{ActivityNotifier, RELAY_BUF_SIZE};
 
 /// Silence after the complete GET header was written to the primary
 /// tunnel before one alternate-tunnel attempt is started. Fixed, not
@@ -1598,7 +1599,7 @@ pub(crate) struct RaceReaderArgs<'a, A, B> {
     pub(crate) client_write: tokio::io::WriteHalf<&'a mut A>,
     pub(crate) primary_read: tokio::io::ReadHalf<&'a mut B>,
     pub(crate) secondary_rx: oneshot::Receiver<SecondaryLeg>,
-    pub(crate) activity: tokio::sync::watch::Sender<u64>,
+    pub(crate) activity: ActivityNotifier,
     pub(crate) tunnel_bytes: Arc<AtomicU64>,
     pub(crate) client_bytes: Arc<AtomicU64>,
     pub(crate) shared: Arc<RaceShared>,
@@ -1622,7 +1623,7 @@ pub(crate) struct UpstreamRaceReader<'a, A, B> {
     primary_read: tokio::io::ReadHalf<&'a mut B>,
     secondary_rx: Option<oneshot::Receiver<SecondaryLeg>>,
     secondary: Option<SecondaryLeg>,
-    activity: tokio::sync::watch::Sender<u64>,
+    activity: ActivityNotifier,
     tunnel_bytes: Arc<AtomicU64>,
     client_bytes: Arc<AtomicU64>,
     shared: Arc<RaceShared>,
@@ -1661,11 +1662,11 @@ where
             Secondary(io::Result<usize>),
             Arrived(Result<SecondaryLeg, oneshot::error::RecvError>),
         }
-        // Heap buffers: an 8 KiB stack buffer would push this future
-        // (and every caller awaiting it) past the large-future
+        // Heap buffers: RELAY_BUF_SIZE stack buffers would push this
+        // future (and every caller awaiting it) past the large-future
         // threshold.
-        let mut buf_p = Box::new([0u8; 8192]);
-        let mut buf_s = Box::new([0u8; 8192]);
+        let mut buf_p = vec![0u8; RELAY_BUF_SIZE].into_boxed_slice();
+        let mut buf_s = vec![0u8; RELAY_BUF_SIZE].into_boxed_slice();
         loop {
             let read = tokio::select! {
                 biased;
@@ -1729,7 +1730,7 @@ where
         }
         self.tunnel_bytes
             .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        self.activity.send_modify(|count| *count += 1);
+        self.activity.notify(chunk.len());
         if !self.primary_responded {
             self.primary_responded = true;
             self.shared.timings.lock().primary_first_byte_at = Some(Instant::now());
@@ -1777,7 +1778,7 @@ where
         }
         self.tunnel_bytes
             .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        self.activity.send_modify(|count| *count += 1);
+        self.activity.notify(chunk.len());
         if !self.secondary_responded {
             self.secondary_responded = true;
             if self.primary_responded {
