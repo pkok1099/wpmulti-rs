@@ -312,6 +312,26 @@ type SharedDnsResult = Result<Arc<Vec<IpAddr>>, Arc<io::Error>>;
 /// joining a cell that is already stuck on a cold tunnel.
 const SINGLEFLIGHT_HEDGE_AGE: Duration = Duration::from_millis(250);
 
+/// Interval between UDP DNS query retransmissions within one
+/// `query_record` call. A single lost UDP packet (query or response)
+/// otherwise costs the whole 1 s resolve deadline before the router
+/// retries on another tunnel; resending the identical query (same
+/// transaction ID, so a late answer to any copy is accepted) every
+/// 200 ms bounds that loss to one interval. The caller's deadline is
+/// unchanged: retransmission never extends it.
+const UDP_RETRANSMIT_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Instant until which one UDP receive wait may run before the query
+/// is retransmitted: one [`UDP_RETRANSMIT_INTERVAL`] from `now`,
+/// clamped to `deadline`. `None` when the deadline has already
+/// passed, i.e. no further send or wait fits the budget.
+pub(crate) fn udp_retransmit_wait_until(
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    (now < deadline).then(|| deadline.min(now + UDP_RETRANSMIT_INTERVAL))
+}
+
 /// One in-flight singleflight cell: the shared result, the instant
 /// the first waiter created it, and whether a hedge query already
 /// started for it. The creation time lets a late waiter tell a fresh
@@ -995,14 +1015,31 @@ impl InTunnelDnsResolver {
             }
         };
 
+        // Dual-stack A+AAAA run concurrently under the same deadline:
+        // serially, a lost A query burned the whole budget before the
+        // AAAA query was even sent. Results are still folded in
+        // preference order below, so ordering and `last_err` match the
+        // serial version.
+        let results = match qtypes {
+            [only] => vec![
+                self.query_record(stack, domain, server, *only, deadline)
+                    .await,
+            ],
+            [first, second] => {
+                let (first, second) = tokio::join!(
+                    self.query_record(stack, domain, server, *first, deadline),
+                    self.query_record(stack, domain, server, *second, deadline),
+                );
+                vec![first, second]
+            }
+            _ => Vec::new(),
+        };
+
         let mut collected_ips = Vec::new();
         let mut min_ttl = u32::MAX;
         let mut last_err = io::Error::new(io::ErrorKind::NotFound, "no DNS records found");
-        for &qtype in qtypes {
-            match self
-                .query_record(stack, domain, server, qtype, deadline)
-                .await
-            {
+        for result in results {
+            match result {
                 Ok((mut ips, ttl)) => {
                     ips.retain(|ip| mode.allows_ip(*ip));
                     if !ips.is_empty() {
@@ -1039,12 +1076,14 @@ impl InTunnelDnsResolver {
         // own budget and its failure must not look like a tunnel
         // transport failure (audit run-1,
         // `dns-tcp-fallback-failure-triggers-host-dns-leak`).
-        let answered = tokio::time::timeout(
-            self.timeout,
-            Self::query_record_udp(&socket, server, &query, domain, qtype, tx_id),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS query timed out"))??;
+        // The UDP budget is the earlier of the caller's `deadline`
+        // and this resolver's own timeout, as before; within it the
+        // query is retransmitted every `UDP_RETRANSMIT_INTERVAL`
+        // (see `query_record_udp`) instead of waiting it out on one
+        // possibly-lost packet.
+        let udp_deadline = deadline.min(tokio::time::Instant::now() + self.timeout);
+        let answered =
+            Self::query_record_udp(&socket, server, &query, domain, qtype, udp_deadline).await?;
         let Some(answer) = answered else {
             // TCP fallback after a truncated UDP answer: any failure
             // here (refused/reset/timed-out TCP/53) is a failure of
@@ -1074,21 +1113,52 @@ impl InTunnelDnsResolver {
     }
 
     /// One UDP DNS exchange: send `query` to `server` and wait for the
-    /// matching response. Returns `Ok(None)` when the response has the
-    /// TC (Truncated) bit set and the caller must retry over TCP.
+    /// matching response, retransmitting the identical query every
+    /// [`UDP_RETRANSMIT_INTERVAL`] until `deadline` so one lost packet
+    /// costs an interval, not the whole budget. Returns `Ok(None)`
+    /// when the response has the TC (Truncated) bit set and the caller
+    /// must retry over TCP; `TimedOut` when the deadline passes with
+    /// no matching response.
     async fn query_record_udp(
         socket: &crate::netstack::VirtualUdpSocket,
         server: SocketAddr,
         query: &[u8],
         domain: &str,
         qtype: QueryType,
-        tx_id: u16,
+        deadline: tokio::time::Instant,
     ) -> Result<Option<(Vec<IpAddr>, u32)>, io::Error> {
+        // The transaction ID travels in the query header, as in
+        // `query_record_tcp`; no separate parameter needed.
+        let tx_id = read_u16_be(query, 0)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "DNS query timed out");
+        let Some(mut retransmit_at) =
+            udp_retransmit_wait_until(tokio::time::Instant::now(), deadline)
+        else {
+            return Err(timed_out());
+        };
         socket.send_to(query, server).await?;
 
         let mut buf = [0u8; 1500];
         loop {
-            let (len, from) = socket.recv_from(&mut buf).await?;
+            let (len, from) =
+                match tokio::time::timeout_at(retransmit_at, socket.recv_from(&mut buf)).await {
+                    Ok(received) => received?,
+                    Err(_elapsed) => {
+                        // No matching response within one interval: resend
+                        // unless the deadline is spent. Spurious packets
+                        // below do not move `retransmit_at`, so junk traffic
+                        // cannot starve the retransmission.
+                        let Some(next) =
+                            udp_retransmit_wait_until(tokio::time::Instant::now(), deadline)
+                        else {
+                            return Err(timed_out());
+                        };
+                        retransmit_at = next;
+                        socket.send_to(query, server).await?;
+                        continue;
+                    }
+                };
             if from != server {
                 continue;
             }

@@ -14,6 +14,7 @@ use crate::netstack::bridge::{
 };
 use crate::netstack::dns::{
     DnsError, DnsLruCache, QueryType, build_query, build_response, parse_response,
+    udp_retransmit_wait_until,
 };
 use crate::netstack::stack::{StackDnsConfig, VirtualNetworkStack};
 
@@ -723,19 +724,21 @@ async fn test_in_tunnel_dns_ip_literal_fast_path() {
     stack.close().await;
 }
 
-#[tokio::test]
-async fn test_in_tunnel_dns_resolution_and_cache() {
-    let config = make_test_config("10.2.0.2/32", None);
-    let (bridge, mut ip_send, mut ip_recv) = VirtualTunBridge::new(DEFAULT_MTU, 64);
-    let stack = VirtualNetworkStack::new(&config, bridge).unwrap();
+/// Mock in-tunnel DNS responder on the tunnel bridge: drops the
+/// first `drop_first` query packets (simulating UDP loss), answers
+/// the next one with A 93.184.216.34, and returns how many query
+/// packets it saw.
+async fn mock_dns_responder(
+    mut ip_send: BridgeIpSend,
+    mut ip_recv: BridgeIpRecv,
+    drop_first: usize,
+) -> usize {
+    use zerocopy::IntoBytes;
 
     let mut pool = gotatun::packet::PacketBufPool::<4096>::new(16);
-
-    // Spawn mock DNS responder task on the tunnel bridge
-    let responder_task = tokio::spawn(async move {
-        use gotatun::tun::{IpRecv, IpSend};
-        use zerocopy::IntoBytes;
-
+    let mut seen = 0usize;
+    loop {
+        seen += 1;
         let mut packets = ip_recv.recv(&mut pool).await.unwrap();
         let pkt = packets.next().unwrap();
         let raw = (*pkt).as_bytes();
@@ -781,8 +784,22 @@ async fn test_in_tunnel_dns_resolution_and_cache() {
         reply_pkt.copy_from_slice(&reply_raw);
         let ip_reply = reply_pkt.try_into_ip().unwrap();
 
-        ip_send.send(ip_reply).await.unwrap();
-    });
+        if seen > drop_first {
+            ip_send.send(ip_reply).await.unwrap();
+            return seen;
+        }
+        // Dropped query: loop and wait for the retransmission.
+    }
+}
+
+#[tokio::test]
+async fn test_in_tunnel_dns_resolution_and_cache() {
+    let config = make_test_config("10.2.0.2/32", None);
+    let (bridge, ip_send, ip_recv) = VirtualTunBridge::new(DEFAULT_MTU, 64);
+    let stack = VirtualNetworkStack::new(&config, bridge).unwrap();
+
+    // Spawn mock DNS responder task on the tunnel bridge
+    let responder_task = tokio::spawn(mock_dns_responder(ip_send, ip_recv, 0));
 
     // First resolution: queries tunnel mock DNS
     let resolved = stack.resolve_in_tunnel("example.com").await.unwrap();
@@ -795,6 +812,54 @@ async fn test_in_tunnel_dns_resolution_and_cache() {
     assert_eq!(cached, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
 
     stack.close().await;
+}
+
+/// A lost first UDP query must be retransmitted inside the same 1 s
+/// resolve deadline, not waited out: the mock drops query #1 and
+/// answers the retransmission. Without retransmission this resolve
+/// timed out at the deadline and the router retried on another
+/// tunnel (attempt 2/3).
+#[tokio::test]
+async fn test_in_tunnel_dns_retransmits_after_lost_query() {
+    let config = make_test_config("10.2.0.2/32", None);
+    let (bridge, ip_send, ip_recv) = VirtualTunBridge::new(DEFAULT_MTU, 64);
+    let stack = VirtualNetworkStack::new(&config, bridge).unwrap();
+
+    let responder_task = tokio::spawn(mock_dns_responder(ip_send, ip_recv, 1));
+
+    let started = std::time::Instant::now();
+    let resolved = stack.resolve_in_tunnel("example.com").await.unwrap();
+    assert_eq!(resolved, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+    // One 200 ms retransmit interval, well inside the 1 s deadline.
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "resolve took {:?}, expected one retransmit interval",
+        started.elapsed()
+    );
+    assert_eq!(responder_task.await.unwrap(), 2);
+
+    stack.close().await;
+}
+
+#[test]
+fn test_udp_retransmit_wait_until_clamps_to_deadline() {
+    let now = tokio::time::Instant::now();
+    // Plenty of budget: wait one 200 ms interval, then retransmit.
+    assert_eq!(
+        udp_retransmit_wait_until(now, now + Duration::from_secs(1)),
+        Some(now + Duration::from_millis(200))
+    );
+    // Less than one interval left: wait only to the deadline.
+    assert_eq!(
+        udp_retransmit_wait_until(now, now + Duration::from_millis(50)),
+        Some(now + Duration::from_millis(50))
+    );
+    // Deadline spent: no further send or wait fits.
+    assert_eq!(udp_retransmit_wait_until(now, now), None);
+    assert_eq!(
+        udp_retransmit_wait_until(now, now - Duration::from_millis(1)),
+        None
+    );
 }
 
 /// Per-stack DNS cache scoping (audit run-3 #4): replaces
@@ -1341,10 +1406,14 @@ async fn test_dns_singleflight_hedge_bypasses_slow_cell() {
     );
     let leader_ip = leader.await.unwrap().unwrap();
     assert_eq!(leader_ip, IpAddr::V4(answer));
-    assert_eq!(
-        count_a.load(Ordering::Relaxed),
-        1,
-        "leader must send its own query (one A query: the v4-only interface narrows DualStack to Ipv4Only)"
+    // The leader sent its own query and retransmitted it while the
+    // 800 ms answer was outstanding (one A query, resent every
+    // 200 ms: the v4-only interface narrows DualStack to Ipv4Only,
+    // so every packet counted here is that query or a retransmit).
+    assert!(
+        count_a.load(Ordering::Relaxed) >= 2,
+        "leader must send its own query and retransmit it during the slow answer, saw {} packets",
+        count_a.load(Ordering::Relaxed)
     );
 
     responder_a.abort();
