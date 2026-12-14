@@ -106,7 +106,7 @@ impl AsyncRead for VirtualTcpStream {
                 "network stack is shut down",
             )));
         }
-        if !inner.sockets.iter().any(|(h, _)| h == self.handle) {
+        if !inner.is_live(self.handle) {
             drop(inner);
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -200,7 +200,7 @@ impl AsyncWrite for VirtualTcpStream {
                 "network stack is shut down",
             )));
         }
-        if !inner.sockets.iter().any(|(h, _)| h == self.handle) {
+        if !inner.is_live(self.handle) {
             drop(inner);
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -279,7 +279,7 @@ impl AsyncWrite for VirtualTcpStream {
                 "network stack is shut down",
             )));
         }
-        if !inner.sockets.iter().any(|(h, _)| h == self.handle) {
+        if !inner.is_live(self.handle) {
             drop(inner);
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -337,7 +337,7 @@ impl AsyncWrite for VirtualTcpStream {
                 "network stack is shut down",
             )));
         }
-        if !inner.sockets.iter().any(|(h, _)| h == self.handle) {
+        if !inner.is_live(self.handle) {
             drop(inner);
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -371,20 +371,26 @@ impl AsyncWrite for VirtualTcpStream {
 impl Drop for VirtualTcpStream {
     fn drop(&mut self) {
         let mut inner = self.inner.lock();
-        let exists = inner.sockets.iter().any(|(h, _)| h == self.handle);
-        if exists {
-            let shutdown = inner.shutdown;
-            let socket = inner.sockets.get_mut::<tcp::Socket<'_>>(self.handle);
-            if shutdown || !socket.is_active() {
-                inner.sockets.remove(self.handle);
-                inner.shutdown_wakers.remove(&self.handle);
-            } else {
-                socket.abort();
-                inner.pending_reap.push(self.handle);
-            }
-            drop(inner);
-            self.notify.notify_one();
+        if !inner.is_live(self.handle) {
+            return;
         }
+        let shutdown = inner.shutdown;
+        let active = inner
+            .sockets
+            .get_mut::<tcp::Socket<'_>>(self.handle)
+            .is_active();
+        if shutdown || !active {
+            inner.remove_socket(self.handle);
+            inner.shutdown_wakers.remove(&self.handle);
+        } else {
+            inner
+                .sockets
+                .get_mut::<tcp::Socket<'_>>(self.handle)
+                .abort();
+            inner.pending_reap.push(self.handle);
+        }
+        drop(inner);
+        self.notify.notify_one();
     }
 }
 
@@ -430,7 +436,7 @@ impl VirtualUdpSocket {
             {
                 return Poll::Ready(Err(err));
             }
-            if !inner.sockets.iter().any(|(h, _)| h == self.handle) {
+            if !inner.is_live(self.handle) {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::NotConnected,
                     "udp socket handle not found in socket set",
@@ -490,7 +496,7 @@ impl VirtualUdpSocket {
                     "network stack is shut down",
                 )));
             }
-            if !inner.sockets.iter().any(|(h, _)| h == self.handle) {
+            if !inner.is_live(self.handle) {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::NotConnected,
                     "udp socket handle not found in socket set",
@@ -544,9 +550,8 @@ impl VirtualUdpSocket {
 impl Drop for VirtualUdpSocket {
     fn drop(&mut self) {
         let mut inner = self.inner.lock();
-        let exists = inner.sockets.iter().any(|(h, _)| h == self.handle);
-        if exists {
-            inner.sockets.remove(self.handle);
+        if inner.is_live(self.handle) {
+            inner.remove_socket(self.handle);
             inner.shutdown_wakers.remove(&self.handle);
             drop(inner);
             self.notify.notify_one();

@@ -3,6 +3,7 @@
 //! Provides [`VirtualNetworkStack`], managing the userspace Layer 3 smoltcp interface,
 //! IP routing table, socket set, and asynchronous reactor background task.
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -10,7 +11,8 @@ use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::time::Duration as StdDuration;
 
 use parking_lot::Mutex;
-use smoltcp::iface::{Config, Interface, SocketSet};
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::socket::Socket;
 use smoltcp::socket::tcp::{self, Socket as TcpSocket, SocketBuffer as TcpSocketBuffer};
 use smoltcp::socket::udp::{
     PacketBuffer as UdpPacketBuffer, PacketMetadata as UdpPacketMetadata, Socket as UdpSocket,
@@ -61,22 +63,107 @@ pub(crate) enum WakerSlot {
 pub struct StackInner {
     pub iface: Interface,
     pub sockets: SocketSet<'static>,
-    pub pending_reap: Vec<smoltcp::iface::SocketHandle>,
+    /// Handles currently in `sockets`. Every stream read/write and the
+    /// reactor's reap pass need to know whether a handle is still live;
+    /// scanning `sockets` for that was O(#sockets) on every poll (thousands
+    /// of comparisons per chunk once a daemon holds many connections), so
+    /// the set mirrors the set's handles instead.
+    pub(crate) live: HashSet<SocketHandle>,
+    /// Local ports bound by the sockets in `sockets`, with how many sockets
+    /// hold each one: an explicit `udp_bind(port)` may bind the same port
+    /// twice, and releasing one of them must not free the port the other
+    /// still holds. `alloc_free_ephemeral_port` used to recompute this by
+    /// scanning every socket for every candidate port.
+    pub(crate) ports_in_use: HashMap<u16, u16>,
+    /// Port recorded when each socket was indexed, so removing a socket is
+    /// exact even when the socket can no longer report its own endpoint (an
+    /// aborted TCP socket may already be closed while still in the set).
+    /// Also lets the invariant test check `ports_in_use` against the holders
+    /// it was derived from.
+    pub(crate) port_of_socket: HashMap<SocketHandle, u16>,
+    /// Number of sockets in `sockets`, kept in step with `live` so the
+    /// `MAX_ACTIVE_SOCKETS` cap never walks the set either.
+    pub(crate) socket_count: usize,
+    pub pending_reap: Vec<SocketHandle>,
     pub shutdown: bool,
-    pub shutdown_wakers:
-        std::collections::HashMap<smoltcp::iface::SocketHandle, [Option<std::task::Waker>; 2]>,
+    pub shutdown_wakers: HashMap<SocketHandle, [Option<std::task::Waker>; 2]>,
     pub local_v4: Option<Ipv4Addr>,
     pub local_v6: Option<Ipv6Addr>,
     pub effective_ip_mode: crate::config::IpMode,
 }
 
+/// Whether a deferred-reap socket has finished closing and may be removed.
+fn socket_reapable(sockets: &SocketSet<'_>, handle: SocketHandle) -> bool {
+    match sockets.get::<Socket<'_>>(handle) {
+        Socket::Tcp(s) => matches!(s.state(), tcp::State::Closed | tcp::State::TimeWait),
+        Socket::Udp(_) | Socket::Dns(_) => true,
+    }
+}
+
+/// Remove `handle` from the socket set and from the index that mirrors it.
+/// Returns `false` (and changes nothing) when the handle was already gone.
+///
+/// Free function rather than a method because the reactor reaches the same
+/// fields through a disjoint `&mut` split, where a `&mut self` call is not
+/// available; both paths must keep the index in step identically.
+fn remove_indexed_socket(
+    sockets: &mut SocketSet<'_>,
+    live: &mut HashSet<SocketHandle>,
+    ports_in_use: &mut HashMap<u16, u16>,
+    port_of_socket: &mut HashMap<SocketHandle, u16>,
+    handle: SocketHandle,
+) -> bool {
+    if !live.remove(&handle) {
+        return false;
+    }
+    if let Some(port) = port_of_socket.remove(&handle)
+        && let Some(holders) = ports_in_use.get_mut(&port)
+    {
+        *holders = holders.saturating_sub(1);
+        if *holders == 0 {
+            ports_in_use.remove(&port);
+        }
+    }
+    sockets.remove(handle);
+    true
+}
+
+impl StackInner {
+    /// Whether `handle` is still in the socket set. O(1), and the reason
+    /// `sockets.iter().any(..)` no longer appears on any poll path.
+    pub(crate) fn is_live(&self, handle: SocketHandle) -> bool {
+        self.live.contains(&handle)
+    }
+
+    /// Index a socket just added to `sockets`, bound to `port` (0 = unbound).
+    pub(crate) fn note_socket_added(&mut self, handle: SocketHandle, port: u16) {
+        self.live.insert(handle);
+        self.socket_count = self.live.len();
+        if port != 0 {
+            self.port_of_socket.insert(handle, port);
+            *self.ports_in_use.entry(port).or_insert(0) += 1;
+        }
+    }
+
+    /// Remove `handle`, its port reference and its liveness index. Removing
+    /// a handle that is already gone is a no-op instead of a panic.
+    pub(crate) fn remove_socket(&mut self, handle: SocketHandle) {
+        if remove_indexed_socket(
+            &mut self.sockets,
+            &mut self.live,
+            &mut self.ports_in_use,
+            &mut self.port_of_socket,
+            handle,
+        ) {
+            self.socket_count = self.live.len();
+        }
+    }
+}
+
 /// Register a waker to be notified when the network stack shuts down (bounded by active sockets).
 pub(crate) fn register_shutdown_waker(
-    wakers: &mut std::collections::HashMap<
-        smoltcp::iface::SocketHandle,
-        [Option<std::task::Waker>; 2],
-    >,
-    handle: smoltcp::iface::SocketHandle,
+    wakers: &mut HashMap<SocketHandle, [Option<std::task::Waker>; 2]>,
+    handle: SocketHandle,
     slot: WakerSlot,
     waker: &std::task::Waker,
 ) {
@@ -369,9 +456,13 @@ impl VirtualNetworkStack {
         let inner = Arc::new(Mutex::new(StackInner {
             iface,
             sockets,
+            live: HashSet::new(),
+            ports_in_use: HashMap::new(),
+            port_of_socket: HashMap::new(),
+            socket_count: 0,
             pending_reap: Vec::new(),
             shutdown: false,
-            shutdown_wakers: std::collections::HashMap::new(),
+            shutdown_wakers: HashMap::new(),
             local_v4,
             local_v6,
             effective_ip_mode,
@@ -485,23 +576,15 @@ impl VirtualNetworkStack {
         49152 + (val % 16384)
     }
 
-    /// Check if `port` is currently bound or in use by any socket in `sockets`.
-    fn is_port_in_use(sockets: &SocketSet<'_>, port: u16) -> bool {
-        sockets.iter().any(|(_, sock)| match sock {
-            smoltcp::socket::Socket::Tcp(tcp_sock) => {
-                tcp_sock.local_endpoint().is_some_and(|ep| ep.port == port)
-            }
-            smoltcp::socket::Socket::Udp(udp_sock) => udp_sock.endpoint().port == port,
-            smoltcp::socket::Socket::Dns(_) => false,
-        })
-    }
-
-    /// Allocate an ephemeral port that is not currently used by any socket in `sockets`.
-    fn alloc_free_ephemeral_port(sockets: &SocketSet<'_>) -> io::Result<u16> {
+    /// Allocate an ephemeral port that is not currently used by any socket
+    /// in `ports_in_use` (the index `note_socket_added`/`remove_socket` keep).
+    /// O(1) per candidate instead of a scan over every socket, and the scan
+    /// itself used to run under the stack-wide mutex that the reactor needs.
+    pub(crate) fn alloc_free_ephemeral_port(ports_in_use: &HashMap<u16, u16>) -> io::Result<u16> {
         let start = 49152 + (rand::random::<u16>() % 16384);
         for offset in 0..1024u16 {
             let port = 49152 + ((start - 49152 + offset) % 16384);
-            if !Self::is_port_in_use(sockets, port) {
+            if !ports_in_use.contains_key(&port) {
                 return Ok(port);
             }
         }
@@ -538,18 +621,21 @@ impl VirtualNetworkStack {
                 ));
             }
             let local_ip = select_local_ip(dst, inner.local_v4, inner.local_v6)?;
-            if inner.sockets.iter().count() >= MAX_ACTIVE_SOCKETS {
+            if inner.socket_count >= MAX_ACTIVE_SOCKETS {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "maximum active virtual sockets reached",
                 ));
             }
-            let port = Self::alloc_free_ephemeral_port(&inner.sockets)?;
+            let port = Self::alloc_free_ephemeral_port(&inner.ports_in_use)?;
             let cx = inner.iface.context();
             socket
                 .connect(cx, remote_endpoint, port)
                 .map_err(|e| io::Error::other(format!("tcp connect failed: {e:?}")))?;
-            (inner.sockets.add(socket), port, local_ip)
+            let handle = inner.sockets.add(socket);
+            inner.note_socket_added(handle, port);
+            drop(inner);
+            (handle, port, local_ip)
         };
         let mut guard = ConnectSocketGuard {
             inner: Arc::clone(&self.inner),
@@ -608,21 +694,24 @@ impl VirtualNetworkStack {
                     "network stack is shut down",
                 ));
             }
-            if inner.sockets.iter().count() >= MAX_ACTIVE_SOCKETS {
+            if inner.socket_count >= MAX_ACTIVE_SOCKETS {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "maximum active virtual sockets reached",
                 ));
             }
             let port = if local_port == 0 {
-                Self::alloc_free_ephemeral_port(&inner.sockets)?
+                Self::alloc_free_ephemeral_port(&inner.ports_in_use)?
             } else {
                 local_port
             };
             socket.bind(port).map_err(|e| {
                 io::Error::new(io::ErrorKind::AddrInUse, format!("udp bind failed: {e:?}"))
             })?;
-            (inner.sockets.add(socket), port)
+            let handle = inner.sockets.add(socket);
+            inner.note_socket_added(handle, port);
+            drop(inner);
+            (handle, port)
         };
 
         self.notify.notify_one();
@@ -747,7 +836,7 @@ impl Drop for VirtualNetworkStack {
 
 async fn wait_tcp_handshake(
     inner: &Arc<Mutex<StackInner>>,
-    handle: smoltcp::iface::SocketHandle,
+    handle: SocketHandle,
 ) -> io::Result<()> {
     let inner_clone = Arc::clone(inner);
     std::future::poll_fn(|cx| {
@@ -758,7 +847,7 @@ async fn wait_tcp_handshake(
                 "network stack is shut down",
             )));
         }
-        if !inner.sockets.iter().any(|(h, _)| h == handle) {
+        if !inner.is_live(handle) {
             return std::task::Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "tcp socket handle not found in socket set",
@@ -870,40 +959,42 @@ async fn run_reactor(
         let now = SmolInstant::now();
         let delay = {
             let mut guard = inner.lock();
-            let StackInner {
-                iface,
-                sockets,
-                pending_reap,
-                shutdown_wakers,
-                ..
-            } = &mut *guard;
-            let _ = iface.poll(now, &mut device, sockets);
-            if !pending_reap.is_empty() {
-                let mut still_pending = Vec::new();
-                for handle in pending_reap.drain(..) {
-                    let exists = sockets.iter().any(|(h, _)| h == handle);
-                    if !exists {
-                        shutdown_wakers.remove(&handle);
+            // Field-level split rather than `guard.iface`: `iface.poll` needs
+            // `&mut device` plus `&mut sockets` at once, which disjoint field
+            // borrows allow but a method call on the guard does not.
+            {
+                let StackInner { iface, sockets, .. } = &mut *guard;
+                let _ = iface.poll(now, &mut device, sockets);
+            }
+            if !guard.pending_reap.is_empty() {
+                // Removal goes through `remove_socket`, so a reaped socket
+                // releases its liveness/port index exactly like a dropped
+                // one; the reap predicate only borrows the socket set.
+                let pending = std::mem::take(&mut guard.pending_reap);
+                let mut still_pending = Vec::with_capacity(pending.len());
+                for handle in pending {
+                    if !guard.is_live(handle) {
+                        guard.shutdown_wakers.remove(&handle);
                         continue;
                     }
-                    let can_remove = match sockets.get::<smoltcp::socket::Socket<'_>>(handle) {
-                        smoltcp::socket::Socket::Tcp(s) => {
-                            matches!(s.state(), tcp::State::Closed | tcp::State::TimeWait)
-                        }
-                        smoltcp::socket::Socket::Udp(_) | smoltcp::socket::Socket::Dns(_) => true,
-                    };
-                    if can_remove {
-                        sockets.remove(handle);
-                        shutdown_wakers.remove(&handle);
+                    if socket_reapable(&guard.sockets, handle) {
+                        guard.remove_socket(handle);
+                        guard.shutdown_wakers.remove(&handle);
                     } else {
                         still_pending.push(handle);
                     }
                 }
-                *pending_reap = still_pending;
+                guard.pending_reap = still_pending;
             }
-            let d = iface.poll_delay(now, sockets);
+            // Delay after the reap pass, so it reflects the socket set the
+            // next poll will actually see. The explicit drop ends the lock
+            // before `wait_reactor_step` awaits.
+            let delay = {
+                let StackInner { iface, sockets, .. } = &mut *guard;
+                iface.poll_delay(now, sockets)
+            };
             drop(guard);
-            d
+            delay
         };
 
         if !wait_reactor_step(
@@ -924,7 +1015,7 @@ async fn run_reactor(
 struct ConnectSocketGuard {
     inner: Arc<Mutex<StackInner>>,
     notify: Arc<Notify>,
-    handle: Option<smoltcp::iface::SocketHandle>,
+    handle: Option<SocketHandle>,
 }
 
 impl Drop for ConnectSocketGuard {
@@ -932,11 +1023,9 @@ impl Drop for ConnectSocketGuard {
         if let Some(h) = self.handle.take() {
             {
                 let mut inner = self.inner.lock();
-                let exists = inner.sockets.iter().any(|(existing, _)| existing == h);
-                if exists {
-                    let sock = inner.sockets.get_mut::<TcpSocket<'_>>(h);
-                    sock.abort();
-                    inner.sockets.remove(h);
+                if inner.is_live(h) {
+                    inner.sockets.get_mut::<TcpSocket<'_>>(h).abort();
+                    inner.remove_socket(h);
                 }
                 inner.shutdown_wakers.remove(&h)
             };
