@@ -29,7 +29,6 @@ use common::{
 };
 use etherparse::PacketBuilder;
 use gotatun::tun::IpRecv;
-use gotatun::x25519::{PublicKey, StaticSecret};
 use smoltcp::phy::{Device, TxToken};
 use wpmulti::api::AdminServer;
 use wpmulti::config::{
@@ -46,6 +45,7 @@ use wpmulti::proxy::{
     parse_socks5_udp_packet,
 };
 use wpmulti::tui::{TuiApp, TuiDataSource, render_dashboard};
+use x25519_dalek::{PublicKey, StaticSecret};
 
 fn make_test_conf(id: &str, endpoint: &str) -> TunnelConfig {
     TunnelConfig {

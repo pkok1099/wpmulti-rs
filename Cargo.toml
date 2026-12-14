@@ -30,7 +30,7 @@ gotatun = { git = "https://github.com/pkok1099/gotatun", rev = "fe45d60530e1e624
 gotatun-crypto = { git = "https://github.com/pkok1099/gotatun", rev = "fe45d60530e1e624a27df57535dccd040afe30b9" }
 gotatun-packet = { git = "https://github.com/pkok1099/gotatun", rev = "fe45d60530e1e624a27df57535dccd040afe30b9" }
 tokio = { version = "1.43.0", features = ["full"] }
-x25519-dalek = { version = "2.0.1", features = ["static_secrets", "reusable_secrets", "serde"] }
+x25519-dalek = { version = "3.0", features = ["static_secrets", "reusable_secrets", "serde"] }
 ipnetwork = { version = "0.21.1", features = ["serde"] }
 base64 = "0.23.1"
 bytes = "1"

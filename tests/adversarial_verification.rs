@@ -26,7 +26,6 @@ use std::time::Duration;
 use common::{TestEnvironment, generate_245_cloned_wgcf_configs, temp_admin_socket_path};
 use etherparse::PacketBuilder;
 use gotatun::tun::IpRecv;
-use gotatun::x25519::{PublicKey, StaticSecret};
 use smoltcp::phy::{Device, TxToken};
 use tokio::task::JoinSet;
 use wpmulti::config::{
@@ -38,6 +37,7 @@ use wpmulti::core::{
 };
 use wpmulti::netstack::{DnsLruCache, InTunnelDnsResolver, VirtualNetworkStack, VirtualTunBridge};
 use wpmulti::proxy::{ProxyAuthError, TunnelRouter, TunnelSelector};
+use x25519_dalek::{PublicKey, StaticSecret};
 
 fn make_test_conf(id: &str, endpoint: &str) -> TunnelConfig {
     TunnelConfig {

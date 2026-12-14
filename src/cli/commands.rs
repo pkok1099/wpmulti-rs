@@ -814,7 +814,11 @@ fn probe_error_result(
 async fn build_probe_peers(config: &TunnelConfig, timeout: Duration) -> Vec<gotatun::device::Peer> {
     let mut peers = Vec::with_capacity(config.peers.len());
     for p_cfg in &config.peers {
-        let mut peer = gotatun::device::Peer::new(p_cfg.public_key);
+        // wpmulti keys are x25519-dalek 3; gotatun (pilah) still uses
+        // dalek 2, so keys cross the crate boundary as raw bytes.
+        let mut peer = gotatun::device::Peer::new(gotatun::x25519::PublicKey::from(
+            p_cfg.public_key.to_bytes(),
+        ));
         if let Ok(addr) = p_cfg.endpoint.parse::<SocketAddr>() {
             peer.endpoint = Some(addr);
         } else if let Ok(Ok(mut addrs)) =
@@ -865,7 +869,9 @@ pub async fn run_probe_single(
     let mut builder = gotatun::device::DeviceBuilder::new()
         .with_default_udp()
         .with_ip_pair(bridge_tx, bridge_rx)
-        .with_private_key(config.interface.private_key.clone())
+        .with_private_key(gotatun::x25519::StaticSecret::from(
+            config.interface.private_key.to_bytes(),
+        ))
         .with_peers(peers)
         .suspended(false);
 
@@ -904,6 +910,7 @@ pub async fn run_probe_single(
     };
 
     let t0 = Instant::now();
+    let peer_pubkey = gotatun::x25519::PublicKey::from(peer_pubkey.to_bytes());
     let handshake_res = tokio::time::timeout(timeout, device.force_handshake(&peer_pubkey)).await;
 
     // A handshake alone proves only that the peer answers: the tunnel

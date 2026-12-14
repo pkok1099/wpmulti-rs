@@ -1701,7 +1701,10 @@ impl LifecycleController {
     ) -> Result<Vec<Peer>, CoreError> {
         let mut peers = Vec::with_capacity(config_peers.len());
         for p_cfg in config_peers {
-            let mut peer = Peer::new(p_cfg.public_key);
+            // Dalek 3 -> dalek 2 (gotatun pilah) via raw bytes.
+            let mut peer = Peer::new(gotatun::x25519::PublicKey::from(
+                p_cfg.public_key.to_bytes(),
+            ));
             if let Ok(addr) = p_cfg.endpoint.parse::<SocketAddr>() {
                 peer.endpoint = Some(addr);
             } else {
@@ -1738,7 +1741,7 @@ impl LifecycleController {
         Rx: IpRecv,
     {
         let mut builder = builder
-            .with_private_key(private_key)
+            .with_private_key(gotatun::x25519::StaticSecret::from(private_key.to_bytes()))
             .with_peers(peers)
             .suspended(false);
         if let Some(port) = listen_port {

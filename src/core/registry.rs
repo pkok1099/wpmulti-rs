@@ -85,9 +85,12 @@ impl WgDevice {
         &self,
         public_key: &x25519_dalek::PublicKey,
     ) -> Result<(), gotatun::device::Error> {
+        // Dalek 3 key in, dalek 2 key (gotatun pilah) out: convert
+        // through raw bytes at the crate boundary.
+        let public_key = gotatun::x25519::PublicKey::from(public_key.to_bytes());
         match self {
-            Self::Proxy(device) => device.force_handshake(public_key).await,
-            Self::Vpn(device) => device.force_handshake(public_key).await,
+            Self::Proxy(device) => device.force_handshake(&public_key).await,
+            Self::Vpn(device) => device.force_handshake(&public_key).await,
         }
     }
 }
