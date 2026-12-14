@@ -24,7 +24,7 @@ use crate::core::router::{
 use crate::core::selection::{
     WarmList, dormant_surcharge_ms, score_entry, slow_start_weight, tunnel_score,
 };
-use crate::core::warm_up_complement_ids;
+use crate::core::{cap_eager_boot_ids, warm_up_complement_ids};
 use crate::proxy::{PoolKeyword, ProxyAuthError, TunnelRouter, TunnelSelector};
 
 fn make_test_tunnel_config(id: &str) -> TunnelConfig {
@@ -4538,6 +4538,17 @@ fn test_warm_up_complement_ids_tops_up_to_eight_sorted() {
         warm_up_complement_ids(&[], &all),
         (1..=8).map(|i| format!("wgcf-{i:03}")).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn test_cap_eager_boot_ids_bounds_boot_set_by_aperture() {
+    let eager: Vec<String> = (1..=199).map(|i| format!("wgcf-{i:03}")).collect();
+    assert_eq!(
+        cap_eager_boot_ids(eager.clone(), 12),
+        (1..=12).map(|i| format!("wgcf-{i:03}")).collect::<Vec<_>>()
+    );
+    // Aperture above the eager count keeps the whole set.
+    assert_eq!(cap_eager_boot_ids(eager.clone(), 250), eager);
 }
 
 #[tokio::test]

@@ -846,6 +846,11 @@ impl LifecycleController {
         self.max_active_tunnels.store(max.max(1), Ordering::Relaxed);
     }
 
+    /// Current maximum number of concurrently active tunnels.
+    pub fn max_active_tunnels(&self) -> usize {
+        self.max_active_tunnels.load(Ordering::Relaxed)
+    }
+
     /// Configure the fallback DNS server address used when `.conf` has no `DNS` entries.
     pub fn set_dns_fallback(&self, addr: SocketAddr) {
         *self.dns_fallback.lock() = addr;
@@ -1142,22 +1147,36 @@ impl LifecycleController {
         };
 
         if max_active != usize::MAX && active_or_activating_count() >= max_active {
-            let mut candidates: Vec<(u64, String)> = self
+            // Idle Lazy tunnels evict first; idle Eager tunnels are
+            // the second tier so an explicit aperture cap rotates
+            // the warm set instead of failing activation outright
+            // (measured on Colab: eager mode, 199 tunnels,
+            // max_active_tunnels=12 — selection spilled to dormant
+            // eager tunnels past the cap and every activation failed
+            // with "limit reached" because no Lazy tunnel was active
+            // to evict). Without a cap this path never runs, so
+            // eager always-on semantics are unchanged by default.
+            let mut candidates: Vec<(bool, u64, String)> = self
                 .registry
                 .all_entries()
                 .into_iter()
                 .filter(|e| {
                     e.id != target.id
-                        && e.lifecycle_mode == LifecycleMode::Lazy
                         && *e.state.read() == TunnelState::Active
                         && e.stats.active_conns.load(Ordering::SeqCst) == 0
                 })
-                .map(|e| (e.stats.last_active_at.load(Ordering::Relaxed), e.id.clone()))
+                .map(|e| {
+                    (
+                        e.lifecycle_mode == LifecycleMode::Eager,
+                        e.stats.last_active_at.load(Ordering::Relaxed),
+                        e.id.clone(),
+                    )
+                })
                 .collect();
 
-            candidates.sort_by_key(|(last_active, _)| *last_active);
+            candidates.sort_by_key(|(is_eager, last_active, _)| (*is_eager, *last_active));
 
-            for (_, evict_id) in candidates {
+            for (_, _, evict_id) in candidates {
                 if active_or_activating_count() < max_active {
                     break;
                 }

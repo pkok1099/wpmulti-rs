@@ -199,6 +199,14 @@ pub(crate) const WARM_UP_TARGET_TUNNELS: usize = 8;
 /// are already eager. Pure, so the top-up rule is unit-testable.
 /// Disabled tunnels are not filtered here — booting one fails fast
 /// and only warns — so the complement stays a plain id computation.
+/// Eager boot set bounded by the `max_active_tunnels` aperture:
+/// the first `aperture` ids boot at startup, the rest stay dormant
+/// and activate on demand. Pure, so the cap rule is unit-testable.
+pub(crate) fn cap_eager_boot_ids(mut eager_ids: Vec<String>, aperture: usize) -> Vec<String> {
+    eager_ids.truncate(aperture);
+    eager_ids
+}
+
 pub(crate) fn warm_up_complement_ids(eager_ids: &[String], all_ids: &[String]) -> Vec<String> {
     if eager_ids.len() >= WARM_UP_TARGET_TUNNELS {
         return Vec::new();
@@ -785,13 +793,31 @@ impl TunnelManager {
         self.lifecycle.start();
 
         // 2. Eagerly activate Eager tunnels in parallel (bounded concurrency)
-        let eager_ids: Vec<String> = self
+        let mut eager_ids: Vec<String> = self
             .registry
             .all_entries()
             .into_iter()
             .filter(|e| e.lifecycle_mode == LifecycleMode::Eager && !e.is_disabled())
             .map(|e| e.id.clone())
             .collect();
+        // Aperture: `max_active_tunnels` bounds the boot set too.
+        // Booting past it failed startup outright (measured on Colab:
+        // eager mode with 199 tunnels and max_active_tunnels=12
+        // exited with "limit reached" before any listener started),
+        // and booting all 199 measured far worse than a warm set of
+        // 8 (pool-all RR 16 workers: 0.73/1.72 MBps eager-199 vs
+        // 1.65/1.66 MBps lazy warm-8, same binary and harness).
+        // Tunnels past the cap stay dormant and activate on demand
+        // through the normal selection path.
+        let aperture = self.lifecycle.max_active_tunnels();
+        if eager_ids.len() > aperture {
+            tracing::warn!(
+                "Eager boot capped at max_active_tunnels={aperture}: {} of {} eager tunnels boot now, the rest activate on demand",
+                aperture,
+                eager_ids.len()
+            );
+            eager_ids = cap_eager_boot_ids(eager_ids, aperture);
+        }
         // Captured before the boot loop below moves `eager_ids`.
         let has_eager_tunnels = !eager_ids.is_empty();
         let eager_tunnel_count = eager_ids.len();
