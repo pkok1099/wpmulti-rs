@@ -831,7 +831,7 @@ async fn build_probe_peers(config: &TunnelConfig, timeout: Duration) -> Vec<gota
             // Endpoint unresolvable; leave peer.endpoint as None.
         }
         peer.allowed_ips = p_cfg.allowed_ips.clone();
-        peer.preshared_key = p_cfg.preshared_key;
+        peer.preshared_key = p_cfg.preshared_key.map(Into::into);
         peer.keepalive = p_cfg.persistent_keepalive;
         peers.push(peer);
     }

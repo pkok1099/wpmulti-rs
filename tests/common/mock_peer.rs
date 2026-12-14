@@ -213,7 +213,7 @@ impl MockPeerContext {
         let mut tunn = Tunn::new(
             self.server_private.clone(),
             peer_pub,
-            self.preshared_key,
+            self.preshared_key.map(Into::into),
             None,
             self.index_table.clone(),
             Arc::clone(&self.rate_limiter),
