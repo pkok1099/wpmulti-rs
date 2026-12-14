@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::config::{HealthCheckSettings, LifecycleMode};
-use crate::core::registry::TunnelRegistry;
+use crate::config::HealthCheckSettings;
+use crate::core::registry::{TunnelRegistry, TunnelState};
 
 /// Health status of a WireGuard tunnel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -315,9 +315,29 @@ struct ProberTask {
     handle: JoinHandle<()>,
 }
 
-/// Background supervisor periodically checking eager tunnels via `force_handshake`.
-///
-/// Strictly ignores lazy tunnels to ensure zero background overhead while dormant.
+/// Whether a tunnel may be probed this pass: Active (eager or lazy
+/// warm aperture), not disabled, not Dead, and not a HalfOpen tunnel
+/// whose trial slot is taken. Dormant tunnels are never probed, so
+/// probing cannot activate the pool. Pure, so the rule is
+/// unit-testable.
+pub(crate) const fn probe_eligible(
+    disabled: bool,
+    status: HealthStatus,
+    state: TunnelState,
+    can_route: bool,
+) -> bool {
+    if disabled || matches!(status, HealthStatus::Dead) {
+        return false;
+    }
+    if matches!(status, HealthStatus::HalfOpen) && !can_route {
+        return false;
+    }
+    matches!(state, TunnelState::Active)
+}
+
+/// Background supervisor periodically checking Active tunnels via
+/// `force_handshake`: eager tunnels plus the lazy warm aperture.
+/// Dormant tunnels are ignored, so a dormant pool costs nothing.
 #[derive(Debug)]
 pub struct ActiveProber {
     task: Mutex<Option<ProberTask>>,
@@ -426,7 +446,8 @@ impl ActiveProber {
         }
     }
 
-    /// Run a single probe pass over all Eager tunnels with bounded concurrency.
+    /// Run a single probe pass over all Active tunnels with bounded
+    /// concurrency: eager tunnels plus the lazy warm aperture.
     pub async fn probe_eager_tunnels(
         registry: &Arc<TunnelRegistry>,
         settings: &HealthCheckSettings,
@@ -435,11 +456,11 @@ impl ActiveProber {
         Self::probe_eager_tunnels_with_shutdown(registry, settings, &mut rx).await;
     }
 
-    /// Probe one tunnel by id (handshake + egress check), without
-    /// the Eager-mode filter: the boot warm-up complement (see
-    /// [`crate::core::TunnelManager::start_inner`]) warms tunnels the
-    /// periodic prober never touches. A probe failure only records
-    /// health; it never fails the caller.
+    /// Probe one tunnel by id (handshake + egress check): the boot
+    /// warm-up complement (see
+    /// [`crate::core::TunnelManager::start_inner`]) warms tunnels
+    /// before the periodic prober's first pass. A probe failure only
+    /// records health; it never fails the caller.
     pub(crate) async fn probe_single_by_id(
         registry: &Arc<TunnelRegistry>,
         id: &str,
@@ -450,7 +471,7 @@ impl ActiveProber {
         };
         if entry.is_disabled()
             || entry.health.current_status() == HealthStatus::Dead
-            || *entry.state.read() != crate::core::registry::TunnelState::Active
+            || *entry.state.read() != TunnelState::Active
         {
             return;
         }
@@ -477,16 +498,22 @@ impl ActiveProber {
         let mut set = tokio::task::JoinSet::new();
 
         for entry in registry.all_entries() {
-            // STRICTLY SKIP LAZY, DISABLED, DEAD, OR NON-ACTIVE TUNNELS.
-            // Dead tunnels are never probed again: re-probing a tunnel
-            // that already failed 3 breaker trips only burns CPU.
-            if entry.lifecycle_mode != LifecycleMode::Eager
-                || entry.is_disabled()
-                || entry.health.current_status() == HealthStatus::Dead
-                || *entry.state.read() != crate::core::registry::TunnelState::Active
-                || (entry.health.current_status() == HealthStatus::HalfOpen
-                    && !entry.health.can_route())
-            {
+            // Probe every Active tunnel, lazy included: the lazy
+            // warm aperture (boot complement plus on-demand
+            // activations) otherwise goes stale between requests —
+            // handshake freshness is 90 s, so after an idle gap
+            // selection drops out of the live tier and pays
+            // activation + handshake inside the failover budget
+            // again. Dormant tunnels are never probed: probing must
+            // not activate the pool. Dead tunnels are never probed
+            // again: re-probing a tunnel that already failed 3
+            // breaker trips only burns CPU.
+            if !probe_eligible(
+                entry.is_disabled(),
+                entry.health.current_status(),
+                *entry.state.read(),
+                entry.health.can_route(),
+            ) {
                 continue;
             }
 
@@ -554,7 +581,7 @@ impl ActiveProber {
         // unprobed tunnel (toll-gate flow).
         if entry_ref.is_disabled()
             || entry_ref.health.current_status() == HealthStatus::Dead
-            || *entry_ref.state.read() != crate::core::registry::TunnelState::Active
+            || *entry_ref.state.read() != TunnelState::Active
         {
             return;
         }
@@ -635,7 +662,7 @@ impl ActiveProber {
         if !succeeded
             && !unverified
             && !entry_ref.is_disabled()
-            && *entry_ref.state.read() == crate::core::registry::TunnelState::Active
+            && *entry_ref.state.read() == TunnelState::Active
         {
             entry_ref.health.record_failure(threshold, cooldown);
         }

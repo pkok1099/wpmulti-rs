@@ -14,7 +14,7 @@ use crate::config::{
     WgInterfaceConfig, WgPeerConfig,
 };
 use crate::core::TunnelManager;
-use crate::core::health::{HealthStatus, TunnelHealthTracker};
+use crate::core::health::{HealthStatus, TunnelHealthTracker, probe_eligible};
 use crate::core::lifecycle::{LifecycleController, TunnelConnGuard};
 use crate::core::listener::{ListenerSupervisor, MAX_CONNS_PER_SOURCE_IP, PerIpConnTracker};
 use crate::core::registry::{TunnelEntry, TunnelRegistry, TunnelState, TunnelStats};
@@ -4538,6 +4538,49 @@ fn test_warm_up_complement_ids_tops_up_to_eight_sorted() {
         warm_up_complement_ids(&[], &all),
         (1..=8).map(|i| format!("wgcf-{i:03}")).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn test_probe_eligible_covers_active_lazy_but_never_dormant() {
+    // Active tunnels probe regardless of lifecycle mode (the lazy
+    // warm aperture stays fresh); dormant/suspended never probe, so
+    // probing cannot activate the pool.
+    assert!(probe_eligible(
+        false,
+        HealthStatus::Healthy,
+        TunnelState::Active,
+        true
+    ));
+    assert!(!probe_eligible(
+        false,
+        HealthStatus::Healthy,
+        TunnelState::Dormant,
+        true
+    ));
+    assert!(!probe_eligible(
+        false,
+        HealthStatus::Healthy,
+        TunnelState::Suspended,
+        true
+    ));
+    assert!(!probe_eligible(
+        true,
+        HealthStatus::Healthy,
+        TunnelState::Active,
+        true
+    ));
+    assert!(!probe_eligible(
+        false,
+        HealthStatus::Dead,
+        TunnelState::Active,
+        true
+    ));
+    assert!(!probe_eligible(
+        false,
+        HealthStatus::HalfOpen,
+        TunnelState::Active,
+        false
+    ));
 }
 
 #[test]
