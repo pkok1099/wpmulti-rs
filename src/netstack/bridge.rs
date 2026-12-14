@@ -333,8 +333,8 @@ impl Device for VirtualTunBridge {
                 let rx = VirtualTunRxToken { packet };
                 let tx = VirtualTunTxToken {
                     tx_sender: &self.tx_sender,
-                    packet_pool: self.packet_pool.clone(),
-                    counters: Arc::clone(&self.counters),
+                    packet_pool: &self.packet_pool,
+                    counters: &self.counters,
                 };
                 Some((rx, tx))
             }
@@ -349,8 +349,8 @@ impl Device for VirtualTunBridge {
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         (self.tx_sender.capacity() > 0).then(|| VirtualTunTxToken {
             tx_sender: &self.tx_sender,
-            packet_pool: self.packet_pool.clone(),
-            counters: Arc::clone(&self.counters),
+            packet_pool: &self.packet_pool,
+            counters: &self.counters,
         })
     }
 }
@@ -384,8 +384,11 @@ impl RxToken for VirtualTunRxToken {
 /// dropped without being consumed costs nothing.
 pub struct VirtualTunTxToken<'a> {
     tx_sender: &'a mpsc::Sender<Packet<[u8]>>,
-    packet_pool: PacketBufPool,
-    counters: Arc<BridgeCounters>,
+    /// Borrowed from the bridge: cloning the pool and the counter handle per
+    /// token cost locked atomics on every packet, and a token is created per
+    /// `receive`/`transmit` call.
+    packet_pool: &'a PacketBufPool,
+    counters: &'a BridgeCounters,
 }
 
 impl std::fmt::Debug for VirtualTunTxToken<'_> {
@@ -432,29 +435,40 @@ impl BridgeIpSend {
 
 impl IpSend for BridgeIpSend {
     async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
-        // Time the wait for RX channel capacity: when the channel is
-        // full this await stalls gotatun's reader, which stops reading
-        // its UDP socket and lets the kernel drop WireGuard packets
-        // silently (M4 backpressure in the P=64 probe).
-        let start = StdInstant::now();
-        let result = self.rx_sender.send(packet).await;
-        let waited_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if waited_ms > 0 {
-            self.counters
-                .ipsend_wait_ms_total
-                .fetch_add(waited_ms, Ordering::Relaxed);
-            if waited_ms > IPSEND_WAIT_THRESHOLD_MS {
-                self.counters
-                    .ipsend_waits_over_10ms
-                    .fetch_add(1, Ordering::Relaxed);
+        // Fast path: with room in the channel `send` completes without
+        // awaiting, so there is no wait to time and no clock reads. Only the
+        // backpressured path pays for them — that is the only case the
+        // counters describe (M4 backpressure in the P=64 probe: a stalled
+        // send stops gotatun reading its UDP socket, and the kernel then
+        // drops WireGuard packets silently).
+        let result = match self.rx_sender.try_send(packet) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(packet)) => {
+                let start = StdInstant::now();
+                let result = self.rx_sender.send(packet).await;
+                let waited_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if waited_ms > 0 {
+                    self.counters
+                        .ipsend_wait_ms_total
+                        .fetch_add(waited_ms, Ordering::Relaxed);
+                    if waited_ms > IPSEND_WAIT_THRESHOLD_MS {
+                        self.counters
+                            .ipsend_waits_over_10ms
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                result.map_err(|_| ())
             }
-        }
-        result.map_err(|_| {
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+        };
+        result.map_err(|()| {
             io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "VirtualTunBridge netstack rx channel closed",
             )
         })?;
+        // One read-mostly load on the per-packet path; the locked RMW is only
+        // paid when the high-water mark actually moves.
         let depth = self.rx_capacity.saturating_sub(self.rx_sender.capacity());
         if depth > self.counters.rx_depth_max.load(Ordering::Relaxed) {
             self.counters
