@@ -7895,29 +7895,28 @@ async fn test_http_auth_rate_limited_after_repeated_failures() {
 }
 
 #[test]
-fn activity_notifier_throttles_bulk_but_not_partial_chunks() {
-    use crate::proxy::{ACTIVITY_NOTIFY_INTERVAL, ActivityNotifier, RELAY_BUF_SIZE};
+fn relay_activity_idle_deadline_follows_last_chunk() {
+    use crate::proxy::RelayActivity;
 
-    let (tx, rx) = tokio::sync::watch::channel(0u64);
-    let mut notifier = ActivityNotifier::new(tx);
-    let t0 = std::time::Instant::now();
-
-    // First full-buffer chunk notifies.
-    notifier.notify_at(RELAY_BUF_SIZE, t0);
-    assert_eq!(*rx.borrow(), 1);
-    // Bulk chunks inside the interval are suppressed.
-    notifier.notify_at(RELAY_BUF_SIZE, t0 + Duration::from_millis(50));
-    assert_eq!(*rx.borrow(), 1);
-    // A partial chunk (e.g. a split GET header) always notifies, so
-    // silence-replay arming is never suppressed.
-    notifier.notify_at(128, t0 + Duration::from_millis(60));
-    assert_eq!(*rx.borrow(), 2);
-    // A bulk chunk after the interval notifies again.
-    notifier.notify_at(
-        RELAY_BUF_SIZE,
-        t0 + Duration::from_millis(60) + ACTIVITY_NOTIFY_INTERVAL,
+    // No tokio test-util in this crate, so time travel is done by
+    // backdating the activity's time base (fields are visible to this
+    // child module).
+    let mut activity = RelayActivity::new(true);
+    let idle = Duration::from_secs(300);
+    assert_eq!(activity.idle_remaining(idle), Some(idle));
+    // 200 s pass with no chunk: 100 s of the deadline remains.
+    activity.started_at -= Duration::from_secs(200);
+    assert_eq!(
+        activity.idle_remaining(idle),
+        Some(Duration::from_secs(100))
     );
-    assert_eq!(*rx.borrow(), 3);
+    // A chunk now restarts the deadline from the chunk, not from
+    // construction.
+    activity.bump();
+    assert_eq!(activity.idle_remaining(idle), Some(idle));
+    // 300 s after that chunk the deadline has tripped.
+    activity.started_at -= Duration::from_secs(300);
+    assert_eq!(activity.idle_remaining(idle), None);
 }
 
 #[tokio::test]

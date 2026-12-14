@@ -34,7 +34,7 @@ use super::router::{
     DialStages, DynStream, RouterConnectError, TargetAddr, TunnelRouter, TunnelSelector,
     connect_direct,
 };
-use super::{ActivityNotifier, RELAY_BUF_SIZE};
+use super::{RELAY_BUF_SIZE, RelayActivity};
 
 /// Silence after the complete GET header was written to the primary
 /// tunnel before one alternate-tunnel attempt is started. Fixed, not
@@ -1599,7 +1599,7 @@ pub(crate) struct RaceReaderArgs<'a, A, B> {
     pub(crate) client_write: tokio::io::WriteHalf<&'a mut A>,
     pub(crate) primary_read: tokio::io::ReadHalf<&'a mut B>,
     pub(crate) secondary_rx: oneshot::Receiver<SecondaryLeg>,
-    pub(crate) activity: ActivityNotifier,
+    pub(crate) activity: Arc<RelayActivity>,
     pub(crate) tunnel_bytes: Arc<AtomicU64>,
     pub(crate) client_bytes: Arc<AtomicU64>,
     pub(crate) shared: Arc<RaceShared>,
@@ -1623,7 +1623,7 @@ pub(crate) struct UpstreamRaceReader<'a, A, B> {
     primary_read: tokio::io::ReadHalf<&'a mut B>,
     secondary_rx: Option<oneshot::Receiver<SecondaryLeg>>,
     secondary: Option<SecondaryLeg>,
-    activity: ActivityNotifier,
+    activity: Arc<RelayActivity>,
     tunnel_bytes: Arc<AtomicU64>,
     client_bytes: Arc<AtomicU64>,
     shared: Arc<RaceShared>,
@@ -1730,7 +1730,7 @@ where
         }
         self.tunnel_bytes
             .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        self.activity.notify(chunk.len());
+        self.activity.bump();
         if !self.primary_responded {
             self.primary_responded = true;
             self.shared.timings.lock().primary_first_byte_at = Some(Instant::now());
@@ -1778,7 +1778,7 @@ where
         }
         self.tunnel_bytes
             .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        self.activity.notify(chunk.len());
+        self.activity.bump();
         if !self.secondary_responded {
             self.secondary_responded = true;
             if self.primary_responded {

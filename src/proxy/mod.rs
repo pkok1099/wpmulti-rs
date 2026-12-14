@@ -20,10 +20,11 @@ use replay::{
     BlackholeEjectionReason, HEDGE_LOSER_OBSERVE_DEADLINE, HedgeLoserCtx, MAX_CONCURRENT_REPLAYS,
     PostSendReplayToken, RACE_PRIMARY, RACE_SECONDARY_FAILED, REPLAY_BUCKET_CAPACITY,
     RaceReaderArgs, RaceReaderDone, ReplayAdmission, ReplayBudgetSnapshot, ReplayDialCtx,
-    ReplayDialOutcome, ReplaySlotGuard, ReplaySource, SafeGetParse, SecondaryLeg, SilencePhase,
-    SilenceReplay, SuppressReason, UpstreamRaceReader, dial_secondary_leg, next_replay_request_id,
-    parse_safe_http_get_header, replay_budget_note_primary_request, replay_budget_snapshot,
-    replay_budget_try_start, replay_metrics, spawn_hedge_loser_observer,
+    ReplayDialOutcome, ReplaySlotGuard, ReplaySource, SILENCE_REPLAY_DELAY, SafeGetParse,
+    SecondaryLeg, SilencePhase, SilenceReplay, SuppressReason, UpstreamRaceReader,
+    dial_secondary_leg, next_replay_request_id, parse_safe_http_get_header,
+    replay_budget_note_primary_request, replay_budget_snapshot, replay_budget_try_start,
+    replay_metrics, spawn_hedge_loser_observer,
 };
 
 pub use http::{
@@ -71,53 +72,67 @@ pub(crate) const CONNECT_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 /// when a full window was already buffered.
 pub(crate) const RELAY_BUF_SIZE: usize = 64 * 1024;
 
-/// Minimum spacing between activity notifications for full-buffer
-/// (bulk) chunks; see [`ActivityNotifier`].
-pub(crate) const ACTIVITY_NOTIFY_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Throttled sender for a session's activity watch channel.
+/// Session-wide relay activity for the idle watchdog.
 ///
-/// The epoch loop wakes on every notification to reset the
-/// [`CONNECT_IDLE_TIMEOUT`] watchdog (5 minutes) and to check
-/// whether the buffered prefix now holds a complete eligible GET
-/// header for the silence replay. Notifying per chunk made bulk
-/// transfers wake that loop thousands of times per second for a
-/// watchdog with minute granularity. Full-buffer chunks — the bulk
-/// case — therefore notify at most once per
-/// [`ACTIVITY_NOTIFY_INTERVAL`], which keeps the watchdog honest
-/// (it can fire at most one interval early after flow stops).
-/// Partial chunks always notify immediately: a GET header split
-/// across small chunks followed by silence must still arm the
-/// silence replay, and a suppressed trailing notification would
-/// never arrive. Each direction owns its own notifier, so a
-/// session notifies at most ~2x per interval in total.
-pub(crate) struct ActivityNotifier {
-    sender: tokio::sync::watch::Sender<u64>,
-    last_notified: Option<Instant>,
+/// Every forwarded chunk stamps the time it moved (one relaxed store);
+/// the epoch loop reads that stamp only when its idle timer fires, so
+/// a bulk transfer no longer wakes the loop per chunk — the deadline
+/// is still measured from the last chunk, so a session that keeps
+/// flowing never trips it and a session that stops is cut exactly
+/// `idle_timeout` later. A monotonic chunk counter cannot do this:
+/// the wakeup path already advances what the loop has seen, so a
+/// chunk forwarded just before the timer fires reads as "no
+/// movement" and ends an active session. A timestamp has no such
+/// ordering hazard. The one window that must still see individual
+/// chunks is the safe-GET silence decision (the buffered prefix has
+/// to be re-examined until it is either eligible or ruled out), so
+/// `wake_needed` keeps a wakeup armed until that decision is final.
+/// Ported from VM perf commit 499c9da; supersedes the previous
+/// throttled watch-channel notifier, which still rebuilt two timers
+/// per epoch-loop wakeup.
+pub(crate) struct RelayActivity {
+    /// Time base for `last_chunk_ms`; the tokio clock so a test that
+    /// pauses time advances the deadline too.
+    started_at: tokio::time::Instant,
+    /// Milliseconds since `started_at` of the most recent forwarded chunk.
+    last_chunk_ms: AtomicU64,
+    wake: tokio::sync::Notify,
+    wake_needed: AtomicBool,
 }
 
-impl ActivityNotifier {
-    pub(crate) const fn new(sender: tokio::sync::watch::Sender<u64>) -> Self {
+impl RelayActivity {
+    fn new(wake_needed: bool) -> Self {
         Self {
-            sender,
-            last_notified: None,
+            started_at: tokio::time::Instant::now(),
+            last_chunk_ms: AtomicU64::new(0),
+            wake: tokio::sync::Notify::const_new(),
+            wake_needed: AtomicBool::new(wake_needed),
         }
     }
 
-    /// Record one forwarded chunk of `chunk_len` bytes.
-    pub(crate) fn notify(&mut self, chunk_len: usize) {
-        self.notify_at(chunk_len, Instant::now());
+    /// Record one forwarded chunk from either direction.
+    pub(crate) fn bump(&self) {
+        let moved_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_chunk_ms.store(moved_ms, Ordering::Relaxed);
+        if self.wake_needed.load(Ordering::Relaxed) {
+            self.wake.notify_one();
+        }
     }
 
-    fn notify_at(&mut self, chunk_len: usize, now: Instant) {
-        let due = chunk_len < RELAY_BUF_SIZE
-            || self
-                .last_notified
-                .is_none_or(|last| now.duration_since(last) >= ACTIVITY_NOTIFY_INTERVAL);
-        if due {
-            self.sender.send_modify(|count| *count += 1);
-            self.last_notified = Some(now);
-        }
+    /// Time left on the idle deadline, measured from the last forwarded
+    /// chunk; `None` once that chunk is `idle_timeout` or more in the past.
+    fn idle_remaining(&self, idle_timeout: Duration) -> Option<Duration> {
+        let now_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // `last_chunk_ms` is an offset from the same base, so the age of
+        // the last chunk is the difference, not the offset itself.
+        let idle_ms = now_ms.saturating_sub(self.last_chunk_ms.load(Ordering::Relaxed));
+        let remaining = idle_timeout.saturating_sub(Duration::from_millis(idle_ms));
+        (!remaining.is_zero()).then_some(remaining)
+    }
+
+    /// The silence decision is final: stop waking the epoch loop per chunk.
+    fn stop_waking(&self) {
+        self.wake_needed.store(false, Ordering::Relaxed);
     }
 }
 
@@ -381,13 +396,12 @@ enum EpochOutcome {
 }
 
 /// Shared state across the epochs of one retrying CONNECT session.
-/// The byte counters and the activity channel live here (not in the
+/// The byte counters and the activity stamp live here (not in the
 /// per-epoch direction futures) so the totals span the re-dial: a
 /// session that is retried and then succeeds reports the bytes of
 /// the whole session, and the idle deadline is session-wide.
 struct RetryCopy {
-    activity_tx: tokio::sync::watch::Sender<u64>,
-    activity_rx: tokio::sync::watch::Receiver<u64>,
+    activity: Arc<RelayActivity>,
     client_bytes: Arc<AtomicU64>,
     tunnel_bytes: Arc<AtomicU64>,
     prefix: Arc<RetryPrefix>,
@@ -586,6 +600,9 @@ impl RetryCopy {
                 self.silence.checked = true;
             }
             SafeGetParse::Incomplete => {}
+        }
+        if self.silence.checked {
+            self.activity.stop_waking();
         }
     }
 
@@ -1054,7 +1071,7 @@ impl RetryCopy {
         A: AsyncRead + AsyncWrite + Unpin,
         B: AsyncRead + AsyncWrite + Unpin,
     {
-        let activity_tx = self.activity_tx.clone();
+        let activity = Arc::clone(&self.activity);
         let client_bytes = Arc::clone(&self.client_bytes);
         let tunnel_bytes = Arc::clone(&self.tunnel_bytes);
         let prefix = Arc::clone(&self.prefix);
@@ -1073,7 +1090,7 @@ impl RetryCopy {
         let mut a_to_b = Box::pin(copy_direction_retry(
             a_read,
             b_write,
-            ActivityNotifier::new(activity_tx.clone()),
+            Arc::clone(&activity),
             Arc::clone(&client_bytes),
             capture,
             true,
@@ -1088,7 +1105,7 @@ impl RetryCopy {
                 client_write: a_write,
                 primary_read: b_read,
                 secondary_rx,
-                activity: ActivityNotifier::new(activity_tx),
+                activity: Arc::clone(&activity),
                 tunnel_bytes: Arc::clone(&tunnel_bytes),
                 client_bytes: Arc::clone(&client_bytes),
                 shared: Arc::clone(&self.silence.shared),
@@ -1101,6 +1118,16 @@ impl RetryCopy {
         // when the epoch ends.
         let mut dial_set: tokio::task::JoinSet<ReplayDialOutcome> = tokio::task::JoinSet::new();
         let mut a_done = false;
+        // One idle timer and one silence timer per epoch, both reset in
+        // place. Rebuilding them per wakeup (the old
+        // `timeout(idle, changed())` plus a fresh `sleep(delay)` on
+        // every iteration) put two timer-wheel operations in the path
+        // of every forwarded chunk that woke the loop.
+        let idle = tokio::time::sleep(idle_timeout);
+        tokio::pin!(idle);
+        let silence_timer = tokio::time::sleep(SILENCE_REPLAY_DELAY);
+        tokio::pin!(silence_timer);
+        let mut silence_armed = false;
         loop {
             // The race reader resolves the replay on its own (primary
             // win / secondary failure): pick up the resolution —
@@ -1109,7 +1136,6 @@ impl RetryCopy {
             // the next wakeup.
             self.check_replay_resolution(tunnel_id);
             let armed = self.silence.phase == SilencePhase::Armed;
-            let delay = self.silence.delay_until_firing();
             let mut spawn_dial = false;
             tokio::select! {
                 res = &mut a_to_b, if !a_done => {
@@ -1121,22 +1147,31 @@ impl RetryCopy {
                 res = &mut upstream => {
                     return self.on_upstream_done(res, a_done, tunnel_id);
                 }
-                res = tokio::time::timeout(idle_timeout, self.activity_rx.changed()) => {
-                    if res.is_err() {
-                        tracing::debug!("CONNECT session closed after {:?} idle", idle_timeout);
-                        return EpochOutcome::Done((
-                            CopyEndKind::IdleTimeout,
-                            Ok((
-                                client_bytes.load(Ordering::Relaxed),
-                                tunnel_bytes.load(Ordering::Relaxed),
-                            )),
-                        ));
-                    }
-                    // A chunk flowed: the buffered prefix may now
-                    // hold a complete eligible GET header.
-                    self.note_activity_for_silence();
+                () = idle.as_mut() => {
+                    // The last-chunk stamp is the only per-chunk
+                    // signal: the deadline restarts in place when
+                    // traffic moved, and trips when it did not.
+                    let Some(remaining) = self.activity.idle_remaining(idle_timeout) else {
+                        return self.idle_timeout_outcome();
+                    };
+                    idle.as_mut().reset(tokio::time::Instant::now() + remaining);
                 }
-                () = tokio::time::sleep(delay), if armed => {
+                () = self.activity.wake.notified() => {
+                    // A chunk flowed while the silence decision is
+                    // still open: the buffered prefix may now hold a
+                    // complete eligible GET header. Once the decision
+                    // is final the copy directions stop waking this
+                    // loop.
+                    self.note_activity_for_silence();
+                    if self.silence.phase == SilencePhase::Armed && !silence_armed {
+                        silence_armed = true;
+                        let remaining = self.silence.delay_until_firing();
+                        silence_timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + remaining);
+                    }
+                }
+                () = silence_timer.as_mut(), if armed => {
                     // The 2.5 s timer fired on an eligible GET. The
                     // arm only decides to start the replay; the
                     // spawn happens after the select, so it can
@@ -1144,28 +1179,48 @@ impl RetryCopy {
                     spawn_dial = self.start_silence_replay(a_done, tunnel_id);
                 }
                 res = dial_set.join_next(), if !dial_set.is_empty() => {
-                    match res {
-                        Some(Ok(outcome)) => {
-                            self.on_dial_outcome(outcome, &mut secondary_tx, tunnel_id);
-                        }
-                        Some(Err(e)) => {
-                            // The dial task panicked: treat it as a
-                            // failed dial and leave the primary alive.
-                            tracing::debug!("silence replay dial task failed: {e}");
-                            self.on_replay_dial_failed(
-                                &router::RouterConnectError::TcpConnect(io::Error::other(
-                                    "dial task failed",
-                                )),
-                                tunnel_id,
-                            );
-                        }
-                        None => {}
-                    }
+                    self.on_dial_task_done(res, &mut secondary_tx, tunnel_id);
                 }
             }
             if spawn_dial {
                 self.spawn_silence_dial(tunnel_id, &mut dial_set);
             }
+        }
+    }
+
+    /// Session-end outcome for the idle watchdog. The byte counts
+    /// read so far are what the session-end record reports for a
+    /// session that died idle.
+    fn idle_timeout_outcome(&self) -> EpochOutcome {
+        tracing::debug!("CONNECT session closed after {:?} idle", self.idle_timeout);
+        EpochOutcome::Done((
+            CopyEndKind::IdleTimeout,
+            Ok((
+                self.client_bytes.load(Ordering::Relaxed),
+                self.tunnel_bytes.load(Ordering::Relaxed),
+            )),
+        ))
+    }
+
+    /// Handle one finished secondary-dial task: a success is fed to
+    /// the race reader, and a task that panicked is treated as a
+    /// failed dial so the primary stays alive.
+    fn on_dial_task_done(
+        &mut self,
+        res: Option<Result<ReplayDialOutcome, tokio::task::JoinError>>,
+        secondary_tx: &mut Option<tokio::sync::oneshot::Sender<SecondaryLeg>>,
+        tunnel_id: Option<&str>,
+    ) {
+        match res {
+            Some(Ok(outcome)) => self.on_dial_outcome(outcome, secondary_tx, tunnel_id),
+            Some(Err(e)) => {
+                tracing::debug!("silence replay dial task failed: {e}");
+                self.on_replay_dial_failed(
+                    &router::RouterConnectError::TcpConnect(io::Error::other("dial task failed")),
+                    tunnel_id,
+                );
+            }
+            None => {}
         }
     }
 
@@ -1392,7 +1447,6 @@ pub(crate) async fn copy_bidirectional_with_zero_response_retry<A>(
 where
     A: AsyncRead + AsyncWrite + Unpin,
 {
-    let (activity_tx, activity_rx) = tokio::sync::watch::channel(0u64);
     let seed = retry
         .as_ref()
         .map_or(Vec::new(), |ctx| ctx.seed_prefix.clone());
@@ -1408,8 +1462,7 @@ where
         .as_ref()
         .map(|ctx| owned_replay_dial_ctx(ctx, request_id, started_at));
     let mut state = RetryCopy {
-        activity_tx,
-        activity_rx,
+        activity: Arc::new(RelayActivity::new(dial_ctx.is_some())),
         client_bytes: Arc::new(AtomicU64::new(0)),
         tunnel_bytes: Arc::new(AtomicU64::new(0)),
         prefix: Arc::new(RetryPrefix::new(seed)),
@@ -1510,8 +1563,8 @@ where
 }
 
 /// Copy one direction until EOF or an I/O error, reporting forwarded
-/// chunks to `activity` (throttled for bulk flow, see
-/// [`ActivityNotifier`]) so the session-wide idle watchdog sees
+/// chunks to `activity` (a timestamp stamp, see [`RelayActivity`])
+/// so the session-wide idle watchdog sees
 /// them, and adding the chunk to the shared `forwarded` counter so the
 /// caller can read the byte totals even when the session ends on the
 /// idle timeout. It also captures the forwarded bytes into `prefix`
@@ -1525,7 +1578,7 @@ where
 async fn copy_direction_retry<R, W>(
     mut read: R,
     mut write: W,
-    mut activity: ActivityNotifier,
+    activity: Arc<RelayActivity>,
     forwarded: Arc<AtomicU64>,
     prefix: Option<Arc<RetryPrefix>>,
     shutdown_on_eof: bool,
@@ -1557,7 +1610,7 @@ where
         }
         write.write_all(chunk).await?;
         forwarded.fetch_add(n as u64, Ordering::Relaxed);
-        activity.notify(n);
+        activity.bump();
     }
 }
 
