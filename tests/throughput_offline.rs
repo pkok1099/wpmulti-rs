@@ -152,6 +152,87 @@ fn proc_cpu_seconds() -> Option<f64> {
     Some((utime + stime) / 100.0)
 }
 
+/// One `/proc/self/status` number in kB (`VmRSS`, `VmHWM`), `None` off Linux.
+fn proc_status_kb(field: &str) -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            // `/proc/self/status` menulis `VmRSS:\t   1234 kB`; buang titik duanya.
+            return rest
+                .trim_start_matches(':')
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok();
+        }
+    }
+    None
+}
+
+/// Latency of the request/response round trip measured on one proxy session.
+struct LatencyStats {
+    rounds: usize,
+    p50_ms: f64,
+    p99_ms: f64,
+}
+
+/// Nearest-rank percentile (ms) of already-sorted durations.
+fn percentile_ms(sorted: &[Duration], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    let last = sorted.len() - 1;
+    let idx = ((last as f64) * p).round() as usize;
+    sorted
+        .get(idx)
+        .map_or(f64::NAN, |d| d.as_secs_f64() * 1000.0)
+}
+
+/// Ping-pong latency probe: one SOCKS5 session, `rounds` write+read pairs of
+/// `payload` bytes. Run after the bulk phase so it never perturbs throughput;
+/// it is what gives the A/B table its p50/p99 columns.
+async fn run_latency_probe(
+    proxy_addr: SocketAddr,
+    echo_port: u16,
+    rounds: usize,
+    payload: usize,
+) -> LatencyStats {
+    if rounds == 0 {
+        return LatencyStats {
+            rounds: 0,
+            p50_ms: f64::NAN,
+            p99_ms: f64::NAN,
+        };
+    }
+    let mut client = Socks5TestClient::connect(proxy_addr)
+        .await
+        .expect("latency client connected");
+    client
+        .greeting(&[METHOD_NO_AUTH])
+        .await
+        .expect("latency greeting");
+    let stream = client
+        .cmd_connect_domain(FAKE_DOMAIN, echo_port)
+        .await
+        .expect("latency CONNECT");
+    let (mut rd, mut wr) = stream.into_split();
+    let mut buf = vec![0u8; payload];
+    fill_chunk(&mut buf, 0);
+    let mut samples = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let start = Instant::now();
+        wr.write_all(&buf).await.expect("latency write");
+        rd.read_exact(&mut buf).await.expect("latency read");
+        samples.push(start.elapsed());
+    }
+    samples.sort();
+    LatencyStats {
+        rounds,
+        p50_ms: percentile_ms(&samples, 0.50),
+        p99_ms: percentile_ms(&samples, 0.99),
+    }
+}
+
 /// Deterministic payload chunk: byte `i` is `(offset + i) mod 251`, so the
 /// reader can verify content without storing the whole stream.
 fn fill_chunk(buf: &mut [u8], offset: usize) {
@@ -303,9 +384,12 @@ fn print_report(
     elapsed: Duration,
     cpu_before: Option<f64>,
     cpu_after: Option<f64>,
+    latency: &LatencyStats,
 ) {
     let secs = elapsed.as_secs_f64();
     let mbps = (total_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+    let rss_kb = proc_status_kb("VmRSS");
+    let rss_peak_kb = proc_status_kb("VmHWM");
     println!(
         "[throughput-offline] connections={connections} bytes_per_conn={bytes_per_conn} chunk={chunk} cpus={cpus}"
     );
@@ -314,7 +398,7 @@ fn print_report(
         "[throughput-offline] total={total_bytes} bytes elapsed={secs:.3}s throughput={mbps:.1} Mbps ({:.1} Mbps/conn)",
         mbps / connections as f64
     );
-    match (cpu_before, cpu_after) {
+    let cpu_wall_pct = match (cpu_before, cpu_after) {
         (Some(before), Some(after)) => {
             let cpu = after - before;
             println!(
@@ -322,9 +406,59 @@ fn print_report(
                 cpu / secs * 100.0,
                 cpu / secs / cpus as f64 * 100.0
             );
+            Some(cpu / secs * 100.0)
         }
-        _ => println!("[throughput-offline] process CPU: unavailable (not Linux /proc)"),
+        _ => {
+            println!("[throughput-offline] process CPU: unavailable (not Linux /proc)");
+            None
+        }
+    };
+    println!(
+        "[throughput-offline] latency rounds={} p50={:.3} ms p99={:.3} ms",
+        latency.rounds, latency.p50_ms, latency.p99_ms
+    );
+
+    // Baris mesin-terbaca untuk skrip A/B (scripts/perf-ab.sh): `RESULT key=value`.
+    println!("RESULT scenario=lokal_proxy_relay");
+    println!("RESULT connections={connections}");
+    println!("RESULT bytes_per_conn={bytes_per_conn}");
+    println!("RESULT chunk={chunk}");
+    println!("RESULT total_bytes={total_bytes}");
+    println!("RESULT elapsed_s={secs:.4}");
+    println!("RESULT mbps={mbps:.3}");
+    println!("RESULT cpus={cpus}");
+    match cpu_wall_pct {
+        Some(pct) => println!("RESULT cpu_wall_pct={pct:.2}"),
+        None => println!("RESULT cpu_wall_pct=n/a"),
     }
+    match rss_kb {
+        Some(kb) => println!("RESULT rss_kb={kb}"),
+        None => println!("RESULT rss_kb=n/a"),
+    }
+    match rss_peak_kb {
+        Some(kb) => println!("RESULT rss_peak_kb={kb}"),
+        None => println!("RESULT rss_peak_kb=n/a"),
+    }
+    println!("RESULT latency_rounds={}", latency.rounds);
+    println!("RESULT p50_ms={:.3}", latency.p50_ms);
+    println!("RESULT p99_ms={:.3}", latency.p99_ms);
+    println!("RESULT dns_queries={dns_queries}");
+    println!("RESULT loadavg={}", loadavg());
+    println!("RESULT commit={}", commit_id());
+}
+
+/// `/proc/loadavg` field 1, untuk ditolak skrip A/B bila > 0.5.
+fn loadavg() -> String {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().map(str::to_string))
+        .unwrap_or_else(|| "n/a".to_string())
+}
+
+/// Commit yang diukur: `WPMULTI_COMMIT` bila diset skrip, selain itu `unknown`
+/// (test binary tidak boleh memanggil `git`).
+fn commit_id() -> String {
+    std::env::var("WPMULTI_COMMIT").unwrap_or_else(|_| "unknown".to_string())
 }
 
 #[tokio::test]
@@ -332,6 +466,8 @@ async fn offline_socks5_connect_throughput() {
     let connections = env_usize("THROUGHPUT_CONNECTIONS", 8);
     let bytes_per_conn = env_usize("THROUGHPUT_BYTES_PER_CONN", 8 * 1024 * 1024);
     let chunk = env_usize("THROUGHPUT_CHUNK_BYTES", 64 * 1024);
+    let latency_rounds = env_usize("THROUGHPUT_LATENCY_ROUNDS", 200);
+    let latency_payload = env_usize("THROUGHPUT_LATENCY_BYTES", 4096);
     assert_eq!(
         bytes_per_conn % chunk,
         0,
@@ -374,6 +510,13 @@ async fn offline_socks5_connect_throughput() {
         target.dns_queries(),
         connections
     );
+    let latency = run_latency_probe(
+        proxy_addr,
+        echo_addr.port(),
+        latency_rounds,
+        latency_payload,
+    )
+    .await;
     print_report(
         connections,
         bytes_per_conn,
@@ -384,5 +527,6 @@ async fn offline_socks5_connect_throughput() {
         elapsed,
         cpu_before,
         cpu_after,
+        &latency,
     );
 }

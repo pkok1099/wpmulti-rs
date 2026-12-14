@@ -1,10 +1,49 @@
-//! Milestone 1 Performance Benchmarks
+//! Performance benchmarks for the wpmulti hot paths.
 //!
-//! Measures performance improvements across the 4 key optimized subsystems:
-//! 1. Virtual TUN bridge packet throughput and recycled buffer allocations
-//! 2. HTTP request header chunked parsing vs 1-byte read loop
-//! 3. MultiTenantRouter tunnel selection with zero-copy Arc<[String]> and O(1) indexed lookup
-//! 4. In-tunnel DNS resolution encoding and DnsLruCache concurrent throughput
+//! ## Cara pakai
+//!
+//! ```sh
+//! cargo bench                       # semua target, 5 sampel
+//! BENCH_SAMPLES=7 cargo bench       # median dari 7 sampel
+//! BENCH_SCALE=4 cargo bench         # 4x iterasi (target berat)
+//! ```
+//!
+//! Setiap target mencetak satu baris mesin-terbaca
+//! `BENCH <name> median_ns_per_op=... ops_per_s=... mb_per_s=... samples=... iters=...`
+//! lalu tabel ringkasan di akhir. Skrip A/B (`scripts/perf-ab.sh`) mem-parse baris itu.
+//!
+//! ## Metodologi (kenapa begini)
+//!
+//! - **Warmup** sebelum pengukuran: iterasi pertama menanggung page-fault, cache
+//!   yang belum hangat, dan alokasi pertama, yang tidak mewakili steady state.
+//! - **Median beberapa sampel**, bukan satu angka: mesin 2 vCPU dipakai bersama,
+//!   jadi satu sampel bisa tersentuh jitter. min/max ikut dicetak supaya sebaran
+//!   terlihat; A/B hanya sah kalau median berbeda > 5% dan sebaran tidak tumpang
+//!   tindih.
+//! - **`std::hint::black_box`** pada input dan output: tanpa itu LLVM boleh
+//!   mengoptimasi seluruh loop jadi nol.
+//! - **Tidak ada `format!`, `Instant::now()`, atau I/O di dalam loop terukur**:
+//!   keduanya akan mengukur dirinya sendiri, bukan kode yang dituju. Semua string
+//!   input disiapkan sebelum loop.
+//! - `nproc`/`loadavg` dicetak di awal: angka yang diambil saat mesin sibuk
+//!   (`loadavg > 0.5`) tidak sah untuk A/B (lihat `docs/perf-plan.md` §8).
+//!
+//! ## Batas yang diketahui
+//!
+//! - `copy_limited_idle`/`forward_chunked_body` (`src/proxy/http.rs`) dan
+//!   `PerIpConnTracker` (`src/core/listener.rs`) `pub(crate)`, jadi tidak bisa
+//!   dipanggil dari bench; dampaknya diukur lewat harness throughput (jalur
+//!   listener), bukan di sini.
+//! - Bukti "scan liveness O(n) di jalur poll" (T2/N1) butuh koneksi TCP
+//!   established dengan peer; bench ini mengukur bagian yang bisa dipanggil tanpa
+//!   peer — indeks socket + alokasi port ephemeral lewat `udp_bind` (target
+//!   `stack_udp_bind_idle_*`, termasuk `_4094` = kasus terburuk tepat di bawah
+//!   `MAX_ACTIVE_SOCKETS`). `stack_connect_churn` (ns per `tcp_connect`+drop)
+//!   **tidak bisa** diukur di sini: `tcp_connect` menunggu handshake sampai
+//!   `connect_timeout`, jadi angka ns/connect akan didominasi timer, bukan indeks.
+//!   Churn connect penuh diukur di harness e2e dengan mock peer.
+//! - `ip_tracker` (C6) juga `pub(crate)`; biaya acquire/release ada di jalur
+//!   accept dan diukur di harness throughput, bukan di bench mikro.
 
 #![allow(
     unreachable_pub,
@@ -26,34 +65,172 @@
 #![warn(clippy::too_many_lines, clippy::cognitive_complexity)]
 
 use std::collections::HashMap;
+use std::hint::black_box;
 use std::io::Cursor;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use etherparse::PacketBuilder;
+use gotatun::packet::PacketBufPool;
 use gotatun::tun::{IpRecv, IpSend};
 use smoltcp::phy::{Device, RxToken, TxToken};
 use tokio::io::AsyncReadExt;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zerocopy::IntoBytes;
 
-use wpmulti::config::{LifecycleMode, PoolStrategy, TunnelConfig, WgInterfaceConfig, WgPeerConfig};
+use wpmulti::config::{LifecycleMode, MainConfig, PoolStrategy, TunnelConfig, WgInterfaceConfig};
+use wpmulti::config::{TuiSortField, WgPeerConfig};
 use wpmulti::core::lifecycle::LifecycleController;
 use wpmulti::core::registry::{TunnelEntry, TunnelRegistry};
 use wpmulti::core::router::MultiTenantRouter;
 use wpmulti::netstack::bridge::{DEFAULT_MTU, VirtualTunBridge};
 use wpmulti::netstack::dns::{DnsLruCache, QueryType, build_query};
+use wpmulti::netstack::stack::VirtualNetworkStack;
 use wpmulti::proxy::http::read_http_request_headers_buffered;
 use wpmulti::proxy::{PoolKeyword, TunnelRouter, TunnelSelector};
+use wpmulti::tui::TuiTab;
+use wpmulti::tui::ui::draw_dashboard;
+use wpmulti::{TuiApp, TuiDataSource, TunnelManager, generate_prometheus_metrics};
 
-fn make_bench_tunnel_config(id: &str) -> TunnelConfig {
-    let iface = WgInterfaceConfig {
+// ---------------------------------------------------------------------------
+// Harness: warmup + N sampel + median + baris mesin-terbaca
+// ---------------------------------------------------------------------------
+
+/// Satu baris hasil bench.
+struct Row {
+    name: &'static str,
+    iters: u64,
+    median_ns: f64,
+    min_ns: f64,
+    max_ns: f64,
+    bytes_per_op: u64,
+}
+
+impl Row {
+    fn ops_per_s(&self) -> f64 {
+        if self.median_ns <= 0.0 {
+            return f64::INFINITY;
+        }
+        1_000_000_000.0 / self.median_ns
+    }
+
+    fn mb_per_s(&self) -> Option<f64> {
+        (self.bytes_per_op > 0 && self.median_ns > 0.0).then(|| {
+            (self.bytes_per_op as f64) / (self.median_ns / 1_000_000_000.0) / (1024.0 * 1024.0)
+        })
+    }
+}
+
+/// Env knob positif; nilai 0/non-angka jatuh ke `default`.
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
+}
+
+fn samples() -> usize {
+    env_u64("BENCH_SAMPLES", 5) as usize
+}
+
+/// Iterasi per sampel untuk target ini (dikali `BENCH_SCALE`).
+fn iters_for(base: u64) -> u64 {
+    base.saturating_mul(env_u64("BENCH_SCALE", 1))
+}
+
+fn ns_per_op(elapsed: Duration, iters: u64) -> f64 {
+    elapsed.as_secs_f64() * 1e9 / iters as f64
+}
+
+/// Susun `Row` dari waktu per-sampel (ns/op); `per_op` diurutkan di sini.
+fn row_from(name: &'static str, iters: u64, bytes_per_op: u64, per_op: &mut [f64]) -> Row {
+    per_op.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_ns = match per_op.len() {
+        0 => f64::NAN,
+        1 => per_op[0],
+        n if n % 2 == 1 => per_op[n / 2],
+        n => (per_op[n / 2 - 1] + per_op[n / 2]) / 2.0,
+    };
+    Row {
+        name,
+        iters,
+        median_ns,
+        min_ns: per_op.first().copied().unwrap_or(f64::NAN),
+        max_ns: per_op.last().copied().unwrap_or(f64::NAN),
+        bytes_per_op,
+    }
+}
+
+/// Ukur `op` sinkron: warmup 1 sampel + `samples()` sampel.
+fn measure(name: &'static str, iters: u64, bytes_per_op: u64, mut op: impl FnMut()) -> Row {
+    let sample_count = samples();
+    for _ in 0..iters {
+        op();
+    }
+    let mut per_op = Vec::with_capacity(sample_count);
+    for _ in 0..sample_count {
+        let start = Instant::now();
+        for _ in 0..iters {
+            op();
+        }
+        per_op.push(ns_per_op(start.elapsed(), iters));
+    }
+    row_from(name, iters, bytes_per_op, &mut per_op)
+}
+
+fn print_row(row: &Row) {
+    let mb = row
+        .mb_per_s()
+        .map_or("n/a".to_string(), |v| format!("{v:.2}"));
+    println!(
+        "BENCH {} median_ns_per_op={:.1} ops_per_s={:.0} mb_per_s={} samples={} iters={} min_ns={:.1} max_ns={:.1}",
+        row.name,
+        row.median_ns,
+        row.ops_per_s(),
+        mb,
+        samples(),
+        row.iters,
+        row.min_ns,
+        row.max_ns
+    );
+}
+
+fn print_summary(rows: &[Row]) {
+    println!("\n===============================================================================");
+    println!("                            BENCHMARK SUMMARY                                   ");
+    println!("===============================================================================");
+    println!(
+        "| {:<30} | {:>10} | {:>15} | {:>12} |",
+        "Target", "iterasi", "median ns/op", "ops/s"
+    );
+    println!("|{:-<32}|{:-<12}|{:-<17}|{:-<14}|", "", "", "", "");
+    for row in rows {
+        println!(
+            "| {:<30} | {:>10} | {:>15.1} | {:>12.0} |",
+            row.name,
+            row.iters,
+            row.median_ns,
+            row.ops_per_s()
+        );
+    }
+    println!("===============================================================================");
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+fn wg_iface_config() -> WgInterfaceConfig {
+    WgInterfaceConfig {
         private_key: StaticSecret::from([7u8; 32]),
         addresses: vec!["172.16.0.2/32".parse().unwrap()],
         dns: vec!["1.1.1.1".parse().unwrap()],
         listen_port: None,
         mtu: 1420,
-    };
+    }
+}
+
+fn make_bench_tunnel_config(id: &str) -> TunnelConfig {
     let peer = WgPeerConfig {
         public_key: PublicKey::from([8u8; 32]),
         endpoint: "127.0.0.1:51820".to_string(),
@@ -63,18 +240,17 @@ fn make_bench_tunnel_config(id: &str) -> TunnelConfig {
     };
     TunnelConfig {
         id: id.to_string(),
-        interface: iface,
+        interface: wg_iface_config(),
         peers: vec![peer],
     }
 }
 
-/// Baseline 1-byte read loop for HTTP header parsing comparison.
+/// Baseline 1-byte read loop untuk pembanding parser header HTTP.
 async fn baseline_read_http_headers<R: AsyncReadExt + Unpin>(
     reader: &mut R,
 ) -> std::io::Result<(String, String, String, HashMap<String, String>)> {
     let mut buf = Vec::with_capacity(512);
     let mut single = [0u8; 1];
-
     loop {
         let n = reader.read(&mut single).await?;
         if n == 0 {
@@ -85,7 +261,6 @@ async fn baseline_read_http_headers<R: AsyncReadExt + Unpin>(
             break;
         }
     }
-
     let text = String::from_utf8_lossy(&buf);
     let mut lines = text.split("\r\n");
     let req_line = lines.next().unwrap_or("");
@@ -93,7 +268,6 @@ async fn baseline_read_http_headers<R: AsyncReadExt + Unpin>(
     let method = parts.next().unwrap_or("").to_string();
     let uri = parts.next().unwrap_or("").to_string();
     let version = parts.next().unwrap_or("").to_string();
-
     let mut headers = HashMap::new();
     for line in lines {
         if line.is_empty() {
@@ -103,149 +277,200 @@ async fn baseline_read_http_headers<R: AsyncReadExt + Unpin>(
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
-
     Ok((method, uri, version, headers))
 }
 
-#[tokio::main]
-async fn main() {
-    println!("===============================================================================");
-    println!("                    WPMULTI MILESTONE 1 BENCHMARK SUITE                        ");
-    println!("===============================================================================\n");
+fn make_http_request() -> Vec<u8> {
+    b"GET http://example.com/api/v1/resource HTTP/1.1\r\n\
+      Host: example.com\r\n\
+      User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n\
+      Accept: application/json, text/plain, */*\r\n\
+      Accept-Encoding: gzip, deflate, br\r\n\
+      Authorization: Basic dXNlcjpwYXNz\r\n\
+      Proxy-Connection: keep-alive\r\n\r\n"
+        .to_vec()
+}
 
-    // -------------------------------------------------------------------------
-    // Benchmark 1: Virtual TUN Bridge Packet Throughput & Recycling
-    // -------------------------------------------------------------------------
-    println!(">>> Running Benchmark 1: Virtual TUN Bridge Packet Throughput & Recycling...");
-    let packet_count = 50_000usize;
+/// Satu config WARP-like seperti beban 245 tunnel.
+const WGCF_CONF: &str = "[Interface]\n\
+PrivateKey = AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=\n\
+Address = 172.16.0.2/32\n\
+Address = 2606:4700:110:8524:5b27:35a3:e0e7:4816/128\n\
+DNS = 1.1.1.1, 1.0.0.1\n\
+MTU = 1280\n\
+\n\
+[Peer]\n\
+PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=\n\
+AllowedIPs = 0.0.0.0/0\n\
+AllowedIPs = ::/0\n\
+Endpoint = engage.cloudflareclient.com:2408\n\
+PersistentKeepalive = 25\n";
 
-    // Build sample 28-byte IPv4 UDP packet
+/// 245 tunnel di manager: dipakai target status/metrics/TUI.
+fn make_manager_245() -> TunnelManager {
+    let tunnels: Vec<TunnelConfig> = (1..=245)
+        .map(|i| make_bench_tunnel_config(&format!("wgcf-{i:03}")))
+        .collect();
+    TunnelManager::new(MainConfig::default(), tunnels).expect("manager dengan 245 tunnel")
+}
+
+// ---------------------------------------------------------------------------
+// Target benchmark
+// ---------------------------------------------------------------------------
+
+/// Bridge: (a) smoltcp TX -> WireGuard RX, (b) WireGuard TX -> smoltcp RX.
+async fn bench_bridge(sample_count: usize) -> Vec<Row> {
+    let packet_count = iters_for(20_000);
     let builder = PacketBuilder::ipv4([10, 0, 0, 1], [10, 0, 0, 2], 64).udp(1234, 5678);
     let mut raw_packet = Vec::new();
     builder
         .write(&mut raw_packet, b"BENCHMARK_PAYLOAD_DATA")
         .unwrap();
-    let packet_size = raw_packet.len();
-
+    let packet_size = raw_packet.len() as u64;
     let (mut bridge, mut bridge_tx, mut bridge_rx) = VirtualTunBridge::new(DEFAULT_MTU, 1024);
-    let mut pool = gotatun::packet::PacketBufPool::<4096>::new(64);
+    let mut pool = PacketBufPool::<4096>::new(64);
+    // Timestamp tetap: `Device::{receive,transmit}` mengabaikannya, dan clock
+    // read di dalam loop akan mengukur jam, bukan bridge.
+    let ts = smoltcp::time::Instant::from_millis(0);
 
-    // smoltcp TX pipeline: transmit -> bridge_rx
-    let start_tx = Instant::now();
-    for _ in 0..packet_count {
-        let now = smoltcp::time::Instant::now();
-        let tx_token = bridge.transmit(now).expect("tx token available");
-        tx_token.consume(packet_size, |buf| {
-            buf.copy_from_slice(&raw_packet);
-        });
-
-        let mut packets = bridge_rx.recv(&mut pool).await.unwrap();
-        let pkt = packets.next().expect("packet received");
-        assert_eq!((*pkt).as_bytes().len(), packet_size);
+    let mut per_op = Vec::with_capacity(sample_count);
+    for sample in 0..=sample_count {
+        let start = Instant::now();
+        for _ in 0..packet_count {
+            let token = bridge.transmit(ts).expect("tx token");
+            token.consume(raw_packet.len(), |buf| {
+                buf.copy_from_slice(black_box(&raw_packet));
+            });
+            // Batch drain seperti reactor: `IpRecv::recv` mengembalikan iterator.
+            black_box(bridge_rx.recv(&mut pool).await.expect("rx batch").count());
+        }
+        if sample > 0 {
+            per_op.push(ns_per_op(start.elapsed(), packet_count));
+        }
     }
-    let elapsed_bridge_tx = start_tx.elapsed();
-    let bridge_tx_rate = packet_count as f64 / elapsed_bridge_tx.as_secs_f64();
-    let bridge_tx_mb =
-        (packet_count * packet_size) as f64 / (1024.0 * 1024.0) / elapsed_bridge_tx.as_secs_f64();
 
-    // smoltcp RX pipeline: bridge_tx -> receive
-    let start_rx = Instant::now();
-    for _ in 0..packet_count {
-        let mut pkt = pool.get();
-        pkt.truncate(packet_size);
-        pkt.copy_from_slice(&raw_packet);
-        let ip_pkt = pkt.try_into_ip().unwrap();
-        bridge_tx.send(ip_pkt).await.unwrap();
-
-        let now = smoltcp::time::Instant::now();
-        let (rx_token, _) = bridge.receive(now).expect("packet received");
-        rx_token.consume(|buf| {
-            assert_eq!(buf.len(), packet_size);
-        });
+    let mut per_op_rx = Vec::with_capacity(sample_count);
+    for sample in 0..=sample_count {
+        let start = Instant::now();
+        for _ in 0..packet_count {
+            let mut pkt = pool.get();
+            pkt.truncate(raw_packet.len());
+            pkt.copy_from_slice(black_box(&raw_packet));
+            let ip_pkt = pkt.try_into_ip().expect("valid ip packet");
+            bridge_tx.send(ip_pkt).await.expect("bridge ip send");
+            let (rx_token, _tx) = bridge.receive(ts).expect("rx token");
+            rx_token.consume(|buf| {
+                black_box(buf.len());
+            });
+        }
+        if sample > 0 {
+            per_op_rx.push(ns_per_op(start.elapsed(), packet_count));
+        }
     }
-    let elapsed_bridge_rx = start_rx.elapsed();
-    let bridge_rx_rate = packet_count as f64 / elapsed_bridge_rx.as_secs_f64();
-    let bridge_rx_mb =
-        (packet_count * packet_size) as f64 / (1024.0 * 1024.0) / elapsed_bridge_rx.as_secs_f64();
 
-    println!(
-        "  * smoltcp TX -> Bridge RX:   {:.2} packets/s ({:.2} MB/s) [Elapsed: {:.2?}]",
-        bridge_tx_rate, bridge_tx_mb, elapsed_bridge_tx
-    );
-    println!(
-        "  * Bridge TX -> smoltcp RX:   {:.2} packets/s ({:.2} MB/s) [Elapsed: {:.2?}]",
-        bridge_rx_rate, bridge_rx_mb, elapsed_bridge_rx
-    );
-
-    // -------------------------------------------------------------------------
-    // Benchmark 2: HTTP Header Parsing (Chunked Buffered vs 1-Byte Read)
-    // -------------------------------------------------------------------------
-    println!("\n>>> Running Benchmark 2: HTTP Request Header Parsing...");
-    let http_req = b"GET http://example.com/api/v1/resource HTTP/1.1\r\n\
-                     Host: example.com\r\n\
-                     User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n\
-                     Accept: application/json, text/plain, */*\r\n\
-                     Accept-Encoding: gzip, deflate, br\r\n\
-                     Authorization: Basic dXNlcjpwYXNz\r\n\
-                     Proxy-Connection: keep-alive\r\n\r\n";
-    let iterations = 10_000usize;
-
-    // Baseline 1-byte read
-    let start_base = Instant::now();
-    for _ in 0..iterations {
-        let mut cursor = Cursor::new(http_req);
-        let (method, uri, _, headers) = baseline_read_http_headers(&mut cursor).await.unwrap();
-        assert_eq!(method, "GET");
-        assert_eq!(uri, "http://example.com/api/v1/resource");
-        assert_eq!(headers.get("host").map(|s| s.as_str()), Some("example.com"));
+    // Token TX murni: acquire token + `consume` 64 byte, tanpa menunggu channel.
+    // Ini biaya per paket yang dibayar reactor pada jalur keluar; token RX
+    // (yang butuh satu paket benar-benar terantre di channel masuk) diukur
+    // `bridge_wg_to_smoltcp` di atas.
+    let mut per_op_tok = Vec::with_capacity(sample_count);
+    let small = 64usize;
+    for sample in 0..=sample_count {
+        let start = Instant::now();
+        for i in 0..packet_count {
+            let tx = bridge.transmit(ts).expect("tx token");
+            tx.consume(small, |buf| {
+                black_box(buf.len());
+            });
+            // Jaga channel TX tetap lapang: drain tiap 16 token.
+            if i % 16 == 0 {
+                black_box(bridge_rx.recv(&mut pool).await.expect("rx batch").count());
+            }
+        }
+        if sample > 0 {
+            per_op_tok.push(ns_per_op(start.elapsed(), packet_count));
+        }
     }
-    let elapsed_base = start_base.elapsed();
-    let base_rate = iterations as f64 / elapsed_base.as_secs_f64();
 
-    // Optimized chunked buffered read
-    let start_opt = Instant::now();
-    for _ in 0..iterations {
-        let mut cursor = Cursor::new(http_req);
-        let (method, uri, _, headers, _) = read_http_request_headers_buffered(&mut cursor)
-            .await
-            .unwrap();
-        assert_eq!(method, "GET");
-        assert_eq!(uri, "http://example.com/api/v1/resource");
-        assert_eq!(headers.get("host").map(|s| s.as_str()), Some("example.com"));
+    vec![
+        row_from(
+            "bridge_smoltcp_to_wg",
+            packet_count,
+            packet_size,
+            &mut per_op,
+        ),
+        row_from(
+            "bridge_wg_to_smoltcp",
+            packet_count,
+            packet_size,
+            &mut per_op_rx,
+        ),
+        row_from(
+            "bridge_tx_token",
+            packet_count,
+            small as u64,
+            &mut per_op_tok,
+        ),
+    ]
+}
+
+/// HTTP header parsing: chunked-buffered vs baseline 1-byte read.
+async fn bench_http_headers(sample_count: usize) -> Vec<Row> {
+    let http_req = make_http_request();
+    let iterations = iters_for(5_000);
+    let bytes = http_req.len() as u64;
+
+    let mut baseline = Vec::with_capacity(sample_count);
+    for sample in 0..=sample_count {
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let mut cursor = Cursor::new(black_box(&http_req));
+            black_box(baseline_read_http_headers(&mut cursor).await.unwrap());
+        }
+        if sample > 0 {
+            baseline.push(ns_per_op(start.elapsed(), iterations));
+        }
     }
-    let elapsed_opt = start_opt.elapsed();
-    let opt_rate = iterations as f64 / elapsed_opt.as_secs_f64();
-    let speedup = elapsed_base.as_secs_f64() / elapsed_opt.as_secs_f64();
 
-    println!(
-        "  * Baseline (1-byte read):    {:.2} req/s [Elapsed: {:.2?}]",
-        base_rate, elapsed_base
-    );
-    println!(
-        "  * Optimized (chunked read):  {:.2} req/s [Elapsed: {:.2?}]",
-        opt_rate, elapsed_opt
-    );
-    println!("  * Speedup Factor:            {:.2}x faster", speedup);
+    let mut chunked = Vec::with_capacity(sample_count);
+    for sample in 0..=sample_count {
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let mut cursor = Cursor::new(black_box(&http_req));
+            black_box(
+                read_http_request_headers_buffered(&mut cursor)
+                    .await
+                    .unwrap(),
+            );
+        }
+        if sample > 0 {
+            chunked.push(ns_per_op(start.elapsed(), iterations));
+        }
+    }
 
-    // -------------------------------------------------------------------------
-    // Benchmark 3: MultiTenantRouter Tunnel Selection
-    // -------------------------------------------------------------------------
-    println!("\n>>> Running Benchmark 3: MultiTenantRouter Tunnel Selection (245 Tunnels)...");
-    let router_selections = 100_000usize;
+    vec![
+        row_from(
+            "http_headers_baseline_1byte",
+            iterations,
+            bytes,
+            &mut baseline,
+        ),
+        row_from("http_headers_chunked_1k", iterations, bytes, &mut chunked),
+    ]
+}
+
+/// Router: pemilihan tunnel di pool 245 (jalur P2C default RoundRobin).
+async fn bench_router(sample_count: usize) -> Vec<Row> {
     let registry = Arc::new(TunnelRegistry::new());
-    for i in 0..245 {
-        let tid = format!("wgcf-{:03}", i);
-        let cfg = make_bench_tunnel_config(&tid);
-        let entry = TunnelEntry::new(&tid, cfg, LifecycleMode::Lazy);
+    for i in 1..=245 {
+        let tid = format!("wgcf-{i:03}");
+        let entry = TunnelEntry::new(&tid, make_bench_tunnel_config(&tid), LifecycleMode::Lazy);
         registry.register(entry).unwrap();
     }
-
     let lifecycle = LifecycleController::new(
         Arc::clone(&registry),
-        std::time::Duration::from_secs(60),
-        std::time::Duration::from_secs(1),
+        Duration::from_secs(60),
+        Duration::from_secs(1),
     );
-
     let router = MultiTenantRouter::new(
         Arc::clone(&lifecycle),
         Arc::clone(&registry),
@@ -253,113 +478,195 @@ async fn main() {
         true,
     );
     let selector = TunnelSelector::ByKeyword(PoolKeyword::RoundRobin);
-
-    // Measure candidate lookup + round-robin selection
-    let start_router = Instant::now();
-    for _ in 0..router_selections {
-        let _ = router.select_tunnel(&selector, None).await;
+    let selections = iters_for(20_000);
+    let mut per_op = Vec::with_capacity(sample_count);
+    for sample in 0..=sample_count {
+        let start = Instant::now();
+        for _ in 0..selections {
+            black_box(router.select_tunnel(&selector, None).await.unwrap());
+        }
+        if sample > 0 {
+            per_op.push(ns_per_op(start.elapsed(), selections));
+        }
     }
-    let elapsed_router = start_router.elapsed();
-    let router_rate = router_selections as f64 / elapsed_router.as_secs_f64();
-    let router_lat_ns = (elapsed_router.as_nanos() as f64) / (router_selections as f64);
+    vec![row_from(
+        "router_select_p2c_245",
+        selections,
+        0,
+        &mut per_op,
+    )]
+}
 
-    println!(
-        "  * Router Throughput:         {:.2} selections/s",
-        router_rate
-    );
-    println!(
-        "  * Average Selection Latency: {:.2} ns/selection",
-        router_lat_ns
-    );
-
-    // -------------------------------------------------------------------------
-    // Benchmark 4: DNS Resolution Encoding & Concurrent LRU Cache
-    // -------------------------------------------------------------------------
-    println!("\n>>> Running Benchmark 4: DNS Query Encoding & Concurrent LRU Cache...");
-    let dns_ops = 100_000usize;
-    let cache = Arc::new(DnsLruCache::new(4096));
-
-    // Pre-populate 100 domains
-    for i in 0..100 {
-        let domain = format!("host-{}.internal.example.org", i);
-        cache.insert(&domain, vec!["93.184.216.34".parse().unwrap()], 300);
+/// DNS: cache hit (normalisasi key + update LRU) dan encoding wire query.
+fn bench_dns() -> Vec<Row> {
+    let cache = DnsLruCache::new(4096);
+    let domains: Vec<String> = (0..100)
+        .map(|i| format!("host-{i}.internal.example.org"))
+        .collect();
+    for domain in &domains {
+        cache.insert(domain, vec!["93.184.216.34".parse().unwrap()], 300);
     }
+    let mut idx = 0usize;
+    let hit = measure("dns_cache_hit", iters_for(50_000), 0, || {
+        let key = &domains[idx % domains.len()];
+        idx += 1;
+        let _ = black_box(cache.get(black_box(key)));
+    });
 
-    // Benchmark concurrent cache reads across 4 tokio tasks
-    let start_dns = Instant::now();
-    let mut tasks = Vec::new();
-    for _ in 0..4 {
-        let c = Arc::clone(&cache);
-        let per_task = dns_ops / 4;
-        tasks.push(tokio::spawn(async move {
-            for i in 0..per_task {
-                let domain = format!("host-{}.internal.example.org", i % 100);
-                let hit = c.get(&domain);
-                assert!(hit.is_some());
+    // Miss: domain yang tidak pernah di-insert (panjang sama, <= 96 byte).
+    let miss_domains: Vec<String> = (0..100)
+        .map(|i| format!("absent-{i}.internal.example.org"))
+        .collect();
+    let mut idx = 0usize;
+    let miss = measure("dns_cache_miss", iters_for(20_000), 0, || {
+        let key = &miss_domains[idx % miss_domains.len()];
+        idx += 1;
+        let _ = black_box(cache.get(black_box(key)));
+    });
+
+    let enc_domains: Vec<String> = (0..500)
+        .map(|i| format!("test-{i}.domain.example.com"))
+        .collect();
+    let mut idx = 0usize;
+    let enc = measure("dns_query_encode", iters_for(20_000), 0, || {
+        let key = &enc_domains[idx % enc_domains.len()];
+        idx += 1;
+        let _ = black_box(build_query(black_box(key), QueryType::A, 0x1234).expect("enc"));
+    });
+    vec![hit, miss, enc]
+}
+
+/// `udp_bind` saat `SocketSet` sudah berisi N socket: biaya indeks socket +
+/// alokasi port ephemeral (`stack.rs::alloc_free_ephemeral_port`).
+async fn bench_stack_bind_scaling(sample_count: usize) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for idle in [0usize, 64, 256, 1024, 2048, 4094] {
+        let (bridge, _ip_send, _ip_recv) = VirtualTunBridge::new(DEFAULT_MTU, 64);
+        let stack =
+            VirtualNetworkStack::new(&wg_iface_config(), bridge).expect("virtual network stack");
+        let mut keep = Vec::with_capacity(idle);
+        for _ in 0..idle {
+            keep.push(
+                stack
+                    .udp_bind_with_size(0, 4096, 4096, 4)
+                    .expect("idle udp socket"),
+            );
+        }
+        let name: &'static str = match idle {
+            0 => "stack_udp_bind_idle_0",
+            64 => "stack_udp_bind_idle_64",
+            256 => "stack_udp_bind_idle_256",
+            1024 => "stack_udp_bind_idle_1024",
+            2048 => "stack_udp_bind_idle_2048",
+            _ => "stack_udp_bind_idle_4094",
+        };
+        let iters = iters_for(500);
+        let mut per_op = Vec::with_capacity(sample_count);
+        for sample in 0..=sample_count {
+            let start = Instant::now();
+            for _ in 0..iters {
+                let socket = stack
+                    .udp_bind_with_size(black_box(0), 4096, 4096, 4)
+                    .expect("udp bind");
+                black_box(socket.local_port());
+                drop(socket);
             }
-        }));
+            if sample > 0 {
+                per_op.push(ns_per_op(start.elapsed(), iters));
+            }
+        }
+        rows.push(row_from(name, iters, 0, &mut per_op));
+        drop(keep);
+        stack.close().await;
     }
-    for t in tasks {
-        t.await.unwrap();
-    }
-    let elapsed_dns = start_dns.elapsed();
-    let dns_rate = dns_ops as f64 / elapsed_dns.as_secs_f64();
-    let dns_lat_ns = (elapsed_dns.as_nanos() as f64) / (dns_ops as f64);
+    rows
+}
 
-    // DNS query wire encoding benchmark
-    let start_enc = Instant::now();
-    for i in 0..dns_ops {
-        let domain = format!("test-{}.domain.example.com", i % 500);
-        let _ = build_query(&domain, QueryType::A, (i % 65535) as u16);
-    }
-    let elapsed_enc = start_enc.elapsed();
-    let enc_rate = dns_ops as f64 / elapsed_enc.as_secs_f64();
+/// Snapshot status (`get_tunnel_stats`) dan scrape `/metrics`, 245 tunnel.
+fn bench_status_metrics() -> Vec<Row> {
+    let manager = make_manager_245();
+    let status = measure("status_snapshot_245", iters_for(2_000), 0, || {
+        black_box(manager.get_tunnel_stats());
+    });
+    let metrics = measure("metrics_scrape_245", iters_for(1_000), 0, || {
+        black_box(generate_prometheus_metrics(&manager));
+    });
+    vec![status, metrics]
+}
 
-    println!(
-        "  * DNS LRU Cache (4 threads): {:.2} lookups/s ({:.2} ns/lookup)",
-        dns_rate, dns_lat_ns
+/// TUI: satu frame penuh dengan 245 tunnel, dan tab log 1000 baris.
+fn bench_tui() -> Vec<Row> {
+    let manager = make_manager_245();
+    let mut app = TuiApp::new(
+        TuiDataSource {
+            admin_url: String::new(),
+        },
+        TuiSortField::Id,
     );
-    println!("  * DNS Query Encoding:        {:.2} queries/s", enc_rate);
+    app.set_tunnels(manager.get_tunnel_stats());
+    let backend = ratatui::backend::TestBackend::new(200, 50);
+    let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+    let overview = measure("tui_frame_245", iters_for(200), 0, || {
+        terminal
+            .draw(|frame| draw_dashboard(frame, &mut app))
+            .expect("draw frame");
+        black_box(terminal.backend().buffer());
+    });
 
-    // -------------------------------------------------------------------------
-    // Summary Table
-    // -------------------------------------------------------------------------
-    println!("\n===============================================================================");
-    println!("                          BENCHMARK SUMMARY RESULTS                            ");
+    app.set_tab(TuiTab::Logs);
+    app.remote_logs = (0..1000)
+        .map(|i| {
+            format!(
+                "2026-12-14T06:00:{:02}Z INFO tunnel wgcf-{:03} {i} sample log line",
+                i % 60,
+                i % 245
+            )
+        })
+        .collect();
+    let logs = measure("tui_frame_logs_1000", iters_for(200), 0, || {
+        terminal
+            .draw(|frame| draw_dashboard(frame, &mut app))
+            .expect("draw frame");
+        black_box(terminal.backend().buffer());
+    });
+    vec![overview, logs]
+}
+
+/// Parsing `.conf` (bentuk file WARP: 2 Address, 2 AllowedIPs, endpoint).
+fn bench_wg_conf() -> Vec<Row> {
+    vec![measure("wg_conf_parse", iters_for(5_000), 0, || {
+        black_box(wpmulti::config::parse_wg_conf(black_box(WGCF_CONF)).unwrap());
+    })]
+}
+
+#[tokio::main]
+async fn main() {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let loadavg = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    println!("===============================================================================");
+    println!("                       WPMULTI PERFORMANCE BENCHMARKS");
     println!("===============================================================================");
     println!(
-        "| Subsystem                      | Operations   | Elapsed     | Rate / Speedup       |"
+        "nproc={cpus} samples={} warmup=1 loadavg={}",
+        samples(),
+        loadavg.trim()
     );
-    println!(
-        "|--------------------------------|--------------|-------------|----------------------|"
-    );
-    println!(
-        "| 1. smoltcp TX -> Bridge RX     | {:>12} | {:>11.2?} | {:>14.2} pkts/s |",
-        packet_count, elapsed_bridge_tx, bridge_tx_rate
-    );
-    println!(
-        "| 1. Bridge TX -> smoltcp RX     | {:>12} | {:>11.2?} | {:>14.2} pkts/s |",
-        packet_count, elapsed_bridge_rx, bridge_rx_rate
-    );
-    println!(
-        "| 2. HTTP Header Baseline (1B)   | {:>12} | {:>11.2?} | {:>14.2} reqs/s |",
-        iterations, elapsed_base, base_rate
-    );
-    println!(
-        "| 2. HTTP Header Chunked (1KB)   | {:>12} | {:>11.2?} | {:>10.2} req/s ({:.1}x) |",
-        iterations, elapsed_opt, opt_rate, speedup
-    );
-    println!(
-        "| 3. MultiTenantRouter (245 tun) | {:>12} | {:>11.2?} | {:>14.2} ops/s  |",
-        router_selections, elapsed_router, router_rate
-    );
-    println!(
-        "| 4. DNS LRU Cache Concurrent    | {:>12} | {:>11.2?} | {:>14.2} hits/s |",
-        dns_ops, elapsed_dns, dns_rate
-    );
-    println!(
-        "| 4. DNS Wire Query Encoding     | {:>12} | {:>11.2?} | {:>14.2} pkts/s |",
-        dns_ops, elapsed_enc, enc_rate
-    );
-    println!("===============================================================================\n");
+    println!("Jika loadavg > 0.5, angka tidak sah untuk A/B (docs/perf-plan.md §8).\n");
+
+    let sample_count = samples();
+    let mut rows = Vec::new();
+    rows.extend(bench_bridge(sample_count).await);
+    rows.extend(bench_http_headers(sample_count).await);
+    rows.extend(bench_router(sample_count).await);
+    rows.extend(bench_dns());
+    rows.extend(bench_stack_bind_scaling(sample_count).await);
+    rows.extend(bench_status_metrics());
+    rows.extend(bench_tui());
+    rows.extend(bench_wg_conf());
+
+    println!();
+    for row in &rows {
+        print_row(row);
+    }
+    print_summary(&rows);
 }
