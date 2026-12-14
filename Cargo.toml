@@ -26,9 +26,9 @@ name = "performance"
 harness = false
 
 [dependencies]
-gotatun = { git = "https://github.com/pkok1099/gotatun", rev = "3b14873e2c20ffa895312dc96b740488dd2c7950", features = ["device"], default-features = false }
-gotatun-crypto = { git = "https://github.com/pkok1099/gotatun", rev = "3b14873e2c20ffa895312dc96b740488dd2c7950" }
-gotatun-packet = { git = "https://github.com/pkok1099/gotatun", rev = "3b14873e2c20ffa895312dc96b740488dd2c7950" }
+gotatun = { git = "https://github.com/pkok1099/gotatun", rev = "fe45d60530e1e624a27df57535dccd040afe30b9", features = ["device"], default-features = false }
+gotatun-crypto = { git = "https://github.com/pkok1099/gotatun", rev = "fe45d60530e1e624a27df57535dccd040afe30b9" }
+gotatun-packet = { git = "https://github.com/pkok1099/gotatun", rev = "fe45d60530e1e624a27df57535dccd040afe30b9" }
 tokio = { version = "1.43.0", features = ["full"] }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets", "reusable_secrets", "serde"] }
 ipnetwork = { version = "0.21.1", features = ["serde"] }

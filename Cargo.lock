@@ -1060,7 +1060,7 @@ dependencies = [
 [[package]]
 name = "gotatun"
 version = "0.10.3"
-source = "git+https://github.com/pkok1099/gotatun?rev=3b14873e2c20ffa895312dc96b740488dd2c7950#3b14873e2c20ffa895312dc96b740488dd2c7950"
+source = "git+https://github.com/pkok1099/gotatun?rev=fe45d60530e1e624a27df57535dccd040afe30b9#fe45d60530e1e624a27df57535dccd040afe30b9"
 dependencies = [
  "aead",
  "base64 0.22.1",
@@ -1100,7 +1100,7 @@ dependencies = [
 [[package]]
 name = "gotatun-crypto"
 version = "0.1.0"
-source = "git+https://github.com/pkok1099/gotatun?rev=3b14873e2c20ffa895312dc96b740488dd2c7950#3b14873e2c20ffa895312dc96b740488dd2c7950"
+source = "git+https://github.com/pkok1099/gotatun?rev=fe45d60530e1e624a27df57535dccd040afe30b9#fe45d60530e1e624a27df57535dccd040afe30b9"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -1110,7 +1110,7 @@ dependencies = [
 [[package]]
 name = "gotatun-packet"
 version = "0.1.0"
-source = "git+https://github.com/pkok1099/gotatun?rev=3b14873e2c20ffa895312dc96b740488dd2c7950#3b14873e2c20ffa895312dc96b740488dd2c7950"
+source = "git+https://github.com/pkok1099/gotatun?rev=fe45d60530e1e624a27df57535dccd040afe30b9#fe45d60530e1e624a27df57535dccd040afe30b9"
 dependencies = [
  "bitfield-struct",
  "bytes",
