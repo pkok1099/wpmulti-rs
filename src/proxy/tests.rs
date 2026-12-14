@@ -3868,6 +3868,64 @@ async fn test_preresolve_uses_selected_tunnel_only() {
     );
 }
 
+/// The first dial attempt must reuse the pre-resolve tunnel: the DNS
+/// cache is per-tunnel, so selecting again for the dial (advancing
+/// round-robin to the next tunnel) paid the resolve twice, the second
+/// time on a tunnel whose cache the pre-resolve had not populated.
+#[tokio::test]
+async fn test_first_dial_reuses_preresolve_tunnel() {
+    use crate::proxy::router::connect_via_router;
+
+    let echo_addr = spawn_echo_tcp_server().await;
+    let make = |id: &str| {
+        Arc::new(
+            RecordingStubTarget::new(id)
+                .with_live()
+                .with_dns("reuse.example.test", "192.0.2.99".parse().unwrap())
+                .with_dial_redirect(echo_addr),
+        )
+    };
+    let target_a = make("wgcf-a");
+    let target_b = make("wgcf-b");
+    let pool = Arc::new(PoolRouter::new(PoolStrategy::RoundRobin, true));
+    pool.add_tunnel(
+        "wgcf-a",
+        Arc::<RecordingStubTarget>::clone(&target_a) as Arc<dyn ProxyTunnelTarget>,
+    );
+    pool.add_tunnel(
+        "wgcf-b",
+        Arc::<RecordingStubTarget>::clone(&target_b) as Arc<dyn ProxyTunnelTarget>,
+    );
+    let router: Arc<dyn TunnelRouter> = pool;
+
+    let (stream, winner, _) = connect_via_router(
+        &router,
+        &TunnelSelector::DefaultPool,
+        &TargetAddr::Domain("reuse.example.test".to_string(), 443),
+        None,
+        None,
+    )
+    .await
+    .expect("connect must succeed");
+    drop(stream);
+    let (winner_t, loser_t) = if winner.as_deref() == Some("wgcf-a") {
+        (&target_a, &target_b)
+    } else {
+        (&target_b, &target_a)
+    };
+    assert_eq!(
+        winner_t.queries().len(),
+        2,
+        "pre-resolve and per-leg resolve must both run on the dial tunnel"
+    );
+    assert!(
+        loser_t.queries().is_empty() && loser_t.dials().is_empty(),
+        "the non-dial tunnel must see no DNS query or dial: queries={:?} dials={:?}",
+        loser_t.queries(),
+        loser_t.dials()
+    );
+}
+
 /// Regression (audit run-3 #6,
 /// `proxy.destination.cgnat-reserved-ranges-not-forbidden`): SOCKS5 and
 /// HTTP CONNECT to CGNAT, benchmarking, reserved, and 0.0.0.0/8-remainder

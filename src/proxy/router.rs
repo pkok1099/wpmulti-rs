@@ -613,8 +613,14 @@ fn log_connect_trace(target: &TargetAddr, trace: &ConnectTrace) {
 /// before. The failover deadline is created after this, so the
 /// pre-resolve never eats the race budget.
 ///
-/// The pre-selected target is dropped at the end of this call — its
-/// trial slot, if one was claimed, is released by the guard's `Drop`.
+/// The selected target is returned so the caller dials its first
+/// attempt through the same tunnel: the DNS cache is per-tunnel
+/// (audit run-3 #4), so re-selecting for the dial paid the resolve a
+/// second time on a different tunnel whose cache the pre-resolve had
+/// not populated — measured on Colab pool-all (199 tunnels, 16
+/// workers) as 18-19 DNS timeouts per 64-request run. `None` for IP
+/// targets (no pre-resolve, selection happens in the dial loop) and
+/// when the selection landed on the excluded tunnel.
 async fn preresolve_on_selected_live_tunnel(
     router: &Arc<dyn TunnelRouter>,
     selector: &TunnelSelector,
@@ -622,16 +628,18 @@ async fn preresolve_on_selected_live_tunnel(
     caller: Caller<'_>,
     exclude_tunnel: Option<&str>,
     trace: &mut ConnectTrace,
-) -> Result<(), RouterConnectError> {
+) -> Result<Option<Arc<dyn ProxyTunnelTarget>>, RouterConnectError> {
     let TargetAddr::Domain(domain, _) = target else {
-        return Ok(());
+        return Ok(None);
     };
     let selected = router
         .select_tunnel_for_peer(selector, caller.credentials, caller.peer_ip)
         .await
         .map_err(RouterConnectError::SelectTunnel)?;
-    let excluded = selected.tunnel_id() == exclude_tunnel;
-    if selected.is_live() && !excluded {
+    if selected.tunnel_id() == exclude_tunnel {
+        return Ok(None);
+    }
+    if selected.is_live() {
         let started = Instant::now();
         let preresolved = resolve_and_validate_domain(selected.as_ref(), domain).await;
         trace.preresolve_ms = Some(duration_ms(started, Instant::now()));
@@ -643,7 +651,7 @@ async fn preresolve_on_selected_live_tunnel(
             );
         }
     }
-    Ok(())
+    Ok(Some(selected))
 }
 
 /// Run one dial without the fix6 race (single-attempt path): fill the
@@ -706,8 +714,9 @@ async fn connect_via_router_inner(
     // Select the tunnel — and verify the caller's credentials against
     // it — BEFORE any DNS leaves the daemon; see
     // `preresolve_on_selected_live_tunnel` for why.
-    preresolve_on_selected_live_tunnel(router, selector, target, caller, exclude_tunnel, trace)
-        .await?;
+    let mut preselected =
+        preresolve_on_selected_live_tunnel(router, selector, target, caller, exclude_tunnel, trace)
+            .await?;
 
     let max_attempts = if matches!(selector, TunnelSelector::ById(_)) {
         1
@@ -726,22 +735,28 @@ async fn connect_via_router_inner(
         }
         attempts_run += 1;
         trace.attempts = attempts_run;
-        let target_tunnel = match router
-            .select_tunnel_for_peer(selector, caller.credentials, caller.peer_ip)
-            .await
-        {
-            Ok(t) => t,
-            Err(e) => {
-                // A credential failure is terminal and must not be masked
-                // by an earlier attempt's error: the client presented
-                // credentials the selected tunnel rejects.
-                if e.kind() == io::ErrorKind::PermissionDenied {
-                    return Err(RouterConnectError::SelectTunnel(e));
+        // First attempt dials the pre-resolve tunnel (see
+        // `preresolve_on_selected_live_tunnel`); later attempts and
+        // IP targets select fresh.
+        let target_tunnel = match preselected.take() {
+            Some(t) => t,
+            None => match router
+                .select_tunnel_for_peer(selector, caller.credentials, caller.peer_ip)
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    // A credential failure is terminal and must not be masked
+                    // by an earlier attempt's error: the client presented
+                    // credentials the selected tunnel rejects.
+                    if e.kind() == io::ErrorKind::PermissionDenied {
+                        return Err(RouterConnectError::SelectTunnel(e));
+                    }
+                    let err = last_err.unwrap_or(RouterConnectError::SelectTunnel(e));
+                    log_terminal_connect_failure(selector, target, &tried_ids, attempts_run, &err);
+                    return Err(err);
                 }
-                let err = last_err.unwrap_or(RouterConnectError::SelectTunnel(e));
-                log_terminal_connect_failure(selector, target, &tried_ids, attempts_run, &err);
-                return Err(err);
-            }
+            },
         };
 
         if let Some(id) = target_tunnel.tunnel_id() {
