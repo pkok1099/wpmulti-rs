@@ -1171,6 +1171,83 @@ async fn test_apply_runtime_config_recovers_listeners_after_failed_rebind() {
 }
 
 #[tokio::test]
+async fn test_start_serializes_with_in_flight_config_apply() {
+    // Audit run-1 #68/#69: `cmd_run` starts the Admin API before
+    // `manager.start()`, so a `POST /config` can land before or while the
+    // boot listener bind runs. Boot must not bind a stale snapshot while a
+    // config apply is in flight; an apply alive at start time must either
+    // finish before the snapshot/start_all (so the new credentials and pool
+    // policy are bound) or run after start_all and reconcile normally.
+    let temp_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let port_old = temp_listener.local_addr().expect("local addr").port();
+    drop(temp_listener);
+    let temp_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let port_new = temp_listener.local_addr().expect("local addr").port();
+    drop(temp_listener);
+    assert_ne!(port_old, port_new);
+
+    let mut config = MainConfig::default();
+    config.per_tunnel.enabled = false;
+    config.shared_listeners = vec![SharedListenerSettings {
+        name: "s5".to_string(),
+        listener_type: ListenerType::Socks5,
+        bind: SocketAddr::new("127.0.0.1".parse().expect("loopback"), port_old),
+        auth_mode: AuthMode::None,
+        global_password: None,
+        default_strategy: PoolStrategy::RoundRobin,
+        allow_anonymous: true,
+        pool: TunnelPoolSelection::All,
+        ip_mode: None,
+    }];
+    let manager =
+        Arc::new(TunnelManager::new(config, vec![make_test_tunnel_config("wgcf-race")]).unwrap());
+
+    // Hold the config-apply lock as an in-flight POST /config would, start
+    // the manager in the background, then apply the new listener config
+    // while holding it (the locking contract of update_runtime_config).
+    let apply_guard = manager.lock_config_apply().await;
+    let start_manager = Arc::clone(&manager);
+    let start_task = tokio::spawn(async move { start_manager.start().await });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !manager.listeners().is_started(),
+        "boot bound listeners from the old snapshot while a config apply held the lock"
+    );
+    assert!(
+        manager.listeners().list_listeners().is_empty(),
+        "boot must not bind any listener before the in-flight apply finishes"
+    );
+
+    let mut new_cfg = manager.config_snapshot();
+    new_cfg.shared_listeners[0].bind =
+        SocketAddr::new("127.0.0.1".parse().expect("loopback"), port_new);
+    manager
+        .update_runtime_config(new_cfg)
+        .expect("apply new listener config under the held lock");
+    drop(apply_guard);
+
+    start_task
+        .await
+        .expect("join start task")
+        .expect("start manager");
+    assert!(manager.listeners().is_started());
+    let listeners = manager.listeners().list_listeners();
+    assert!(
+        listeners
+            .iter()
+            .any(|l| l.is_shared && l.address.port() == port_new),
+        "boot must bind the config that was applied before it started"
+    );
+    assert!(
+        !listeners.iter().any(|l| l.address.port() == port_old),
+        "the pre-apply listener port must never be bound"
+    );
+
+    manager.stop().await.expect("stop manager");
+}
+
+#[tokio::test]
 async fn test_reload_adds_dedicated_listener_after_failed_start() {
     // Audit run-2, issue 2: a failed start leaves the supervisor with
     // `started == false` but `needs_start == true` (asked to run, safe to
@@ -3631,41 +3708,13 @@ impl Drop for RestoreDirPerms {
 }
 
 #[cfg(unix)]
-#[test]
-fn test_in_place_fallback_shrinks_tightens_perms_and_reports_errors() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp = tempfile::TempDir::new().unwrap();
-    let cfg_path = temp.path().join("wpmulti.toml");
-    std::fs::write(&cfg_path, "initial_longer_value = true\n").unwrap();
-    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-    crate::core::try_in_place_fallback_blocking(&cfg_path, "ok = 1\n").unwrap();
-    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "ok = 1\n");
-    let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o640, "world permission bits must be stripped");
-
-    let link_path = temp.path().join("link.toml");
-    std::os::unix::fs::symlink(&cfg_path, &link_path).unwrap();
-    let sym_err =
-        crate::core::try_in_place_fallback_blocking(&link_path, "pwned = true\n").unwrap_err();
-    assert_eq!(sym_err.kind(), std::io::ErrorKind::InvalidInput);
-    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "ok = 1\n");
-
-    let missing_err =
-        crate::core::try_in_place_fallback_blocking(&temp.path().join("missing.toml"), "x = 1\n")
-            .unwrap_err();
-    assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
-}
-
-#[cfg(unix)]
 #[tokio::test]
 async fn test_write_config_atomically_uses_rename_when_parent_is_writable() {
     use std::os::unix::fs::MetadataExt;
 
-    // The packaged unit now grants the config *directory* (not just the
-    // file), so the atomic writer must take the create-temp + rename path
-    // rather than the truncate-in-place fallback (audit run-2,
+    // The packaged unit grants the config *directory* (not just the file),
+    // so the atomic writer must take the create-temp + rename path; there is
+    // no in-place fallback left (audit run-1 #67, audit run-2
     // `packaging.debian.postinst.non-atomic-config-save-is-only-save-path`).
     let temp = tempfile::TempDir::new().unwrap();
     let cfg_path = temp.path().join("wpmulti.toml");
@@ -3703,21 +3752,19 @@ async fn test_write_config_atomically_uses_rename_when_parent_is_writable() {
 }
 
 #[tokio::test]
-async fn test_write_config_atomically_fallback_when_parent_dir_read_only() {
+async fn test_write_config_atomically_fails_closed_when_parent_dir_read_only() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::TempDir::new().unwrap();
     let cfg_dir = temp.path().join("etc_wpmulti");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     let cfg_path = cfg_dir.join("wpmulti.toml");
+    let initial = "initial_longer_value = true\n";
 
-    crate::core::write_config_atomically(&cfg_path, "initial_longer_value = true\n")
+    crate::core::write_config_atomically(&cfg_path, initial)
         .await
         .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&cfg_path).unwrap(),
-        "initial_longer_value = true\n"
-    );
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), initial);
 
     let link_path = cfg_dir.join("link.toml");
     std::os::unix::fs::symlink(&cfg_path, &link_path).unwrap();
@@ -3739,25 +3786,22 @@ async fn test_write_config_atomically_fallback_when_parent_dir_read_only() {
         return;
     }
 
-    // Parent dir is read-only (0o555) so atomic temp+rename is blocked,
-    // regular writable target falls back in-place (including shrinking),
-    // and symlink target surfaces real InvalidInput without masking.
-    crate::core::write_config_atomically(&cfg_path, "updated = true\n")
+    // Parent dir is read-only (0o555) so the sibling temp file cannot be
+    // created. The save must fail closed instead of rewriting the target
+    // in place: an interrupted in-place write can leave a parseable
+    // truncated TOML that omits credentials/listener settings (audit run-1,
+    // #67). The previous file must stay byte-for-byte intact.
+    let err = crate::core::write_config_atomically(&cfg_path, "updated = true\n")
         .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&cfg_path).unwrap(),
-        "updated = true\n"
-    );
+        .expect_err("save with an unwritable config directory must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), initial);
 
-    let err = crate::core::write_config_atomically(&link_path, "pwned = true\n")
+    let link_err = crate::core::write_config_atomically(&link_path, "pwned = true\n")
         .await
-        .unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    assert_eq!(
-        std::fs::read_to_string(&cfg_path).unwrap(),
-        "updated = true\n"
-    );
+        .expect_err("save through a symlink path in an unwritable directory must fail");
+    assert_eq!(link_err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), initial);
 }
 
 /// Send a SOCKS5 CONNECT for an unresolvable domain through `addr` and

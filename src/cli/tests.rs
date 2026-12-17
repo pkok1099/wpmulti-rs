@@ -778,6 +778,29 @@ fn test_probe_table_prints_full_error_text() {
 }
 
 #[test]
+fn test_skipped_tunnel_config_warning_strips_control_chars() {
+    // A crafted `.conf` file name or parse error must not inject ANSI/OSC
+    // sequences into the operator's terminal (audit run-1, #56).
+    use crate::config::TunnelLoadFailure;
+
+    let failure = TunnelLoadFailure {
+        path: PathBuf::from("evil\u{1b}]52;c;OWNED\u{7}.conf"),
+        id: Some("evil".to_string()),
+        error: "parse failed \u{1b}[2J\nspoofed".to_string(),
+    };
+    let mut out = Vec::new();
+    super::commands::write_skipped_tunnel_config_warning(&mut out, &failure);
+    let text = String::from_utf8(out).expect("utf8");
+    let body = text.trim_end_matches('\n');
+    assert!(
+        !body.chars().any(|c| c.is_control()),
+        "raw control character in warning: {text:?}"
+    );
+    assert!(text.contains("warning: skipping broken tunnel config 'evil]52;c;OWNED.conf'"));
+    assert!(text.contains("parse failed [2Jspoofed"));
+}
+
+#[test]
 fn test_udp_blocked_hint_printed_only_for_permission_errors() {
     let eperm = vec![super::ProbeResult {
         id: "test-001".to_string(),

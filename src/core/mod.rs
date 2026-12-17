@@ -1032,6 +1032,17 @@ impl TunnelManager {
             }
         }
 
+        // Serialize the boot listener bind with config applies (audit
+        // run-1 findings #68/#69): a `POST /config` during startup updates
+        // the live config and reconciles listeners, but a reconcile that
+        // lands before `start_all` is skipped by the `is_started`/
+        // `needs_start` guard and one that lands during `start_all` is
+        // skipped by `is_starting`. Holding `config_apply_lock` across the
+        // snapshot, bind, and warm-up seed means an apply either finishes
+        // before this snapshot (so `start_all` binds the new credentials
+        // and pool policy) or runs after `start_all` and reconciles against
+        // the live listeners.
+        let _apply_guard = self.config_apply_lock.lock().await;
         let cfg = self.config.read().clone();
 
         // 3. Start listeners (skipped for the Android VPN engine, which
@@ -1410,20 +1421,6 @@ fn write_and_sync_file(file: &mut std::fs::File, data: &str) -> std::io::Result<
     file.sync_all()
 }
 
-fn is_parent_dir_write_blocked(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    #[cfg(unix)]
-    if matches!(
-        err.raw_os_error(),
-        Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::EBUSY | libc::EXDEV)
-    ) {
-        return true;
-    }
-    false
-}
-
 fn try_atomic_replace_blocking(path: &std::path::Path, data: &str) -> std::io::Result<()> {
     let parent = path
         .parent()
@@ -1458,62 +1455,20 @@ fn try_atomic_replace_blocking(path: &std::path::Path, data: &str) -> std::io::R
     Ok(())
 }
 
-fn write_in_place_and_sync(file: &mut std::fs::File, data: &str) -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-    let target_len = u64::try_from(data.len()).map_err(std::io::Error::other)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(data.as_bytes())?;
-    file.set_len(target_len)?;
-    file.sync_all()
-}
-
-fn try_in_place_fallback_blocking(path: &std::path::Path, data: &str) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing in-place config write to non-regular file or symlink",
-        ));
-    }
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW)
-    };
-    let mut file = opts.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode();
-        if mode & 0o007 != 0 {
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o770));
-        }
-    }
-    write_in_place_and_sync(&mut file, data)
-}
-
 /// Atomically serialize and write config contents to `path`.
 ///
-/// Uses a sibling temp file + `fsync` + `rename`, falling back to a direct `O_NOFOLLOW` in-place
-/// write when only the target file (not its parent directory) is writable.
+/// Uses a sibling temp file + `fsync` + `rename`. When the parent directory
+/// cannot be written there is no atomic fallback: a direct in-place rewrite
+/// can be interrupted into a parseable truncated TOML that omits credentials
+/// and listener settings, so the save fails closed and leaves the previous
+/// file intact (audit run-1 #67).
 pub async fn write_config_atomically(
     path: &std::path::Path,
     contents: &str,
 ) -> std::io::Result<()> {
     let path_owned = path.to_path_buf();
     let data = contents.to_owned();
-    tokio::task::spawn_blocking(
-        move || match try_atomic_replace_blocking(&path_owned, &data) {
-            Ok(()) => Ok(()),
-            Err(e) if is_parent_dir_write_blocked(&e) => {
-                try_in_place_fallback_blocking(&path_owned, &data)
-            }
-            Err(e) => Err(e),
-        },
-    )
-    .await
-    .map_err(std::io::Error::other)?
+    tokio::task::spawn_blocking(move || try_atomic_replace_blocking(&path_owned, &data))
+        .await
+        .map_err(std::io::Error::other)?
 }

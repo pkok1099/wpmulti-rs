@@ -1405,6 +1405,55 @@ async fn test_tui_failed_save_leaves_no_redacted_placeholder_on_disk() {
     server.stop().await;
 }
 
+#[tokio::test]
+async fn test_tui_save_does_not_write_local_config_file() {
+    // Audit run-1 #72: the TUI must not perform a second standalone file
+    // write after its POST /config. That write was not serialized with the
+    // daemon's config lock and could overwrite a concurrent Admin API
+    // write with the TUI's older snapshot, resurrecting a revoked password
+    // or re-enabled tunnel after restart. The daemon's locked POST handler
+    // is the only writer.
+    use crate::config::{MainConfig, load_tunnel_configs_from_dir};
+    use crate::tui::{ConfigField, TuiTab};
+
+    let temp = tempfile::TempDir::new().expect("temp");
+    let conf_dir = temp.path().join("conf.d");
+    std::fs::create_dir_all(&conf_dir).expect("mkdir");
+    write_test_wg_conf(&conf_dir, "t1", "172.16.0.2/32", "127.0.0.1:51820");
+    let tunnels = load_tunnel_configs_from_dir(&conf_dir).expect("load");
+    let daemon_path = temp.path().join("daemon.toml");
+    let tui_path = temp.path().join("tui-attached.toml");
+
+    let cfg = build_remote_tui_test_config(&conf_dir);
+    let initial = toml::to_string_pretty(&cfg).expect("toml");
+    std::fs::write(&daemon_path, &initial).expect("write daemon toml");
+    std::fs::write(&tui_path, &initial).expect("write tui toml");
+
+    let mgr = Arc::new(TunnelManager::new(cfg, tunnels).expect("mgr"));
+    mgr.set_config_path(daemon_path.clone());
+    let (_server, _sock_dir, source) = remote_data_source_for(&mgr).await;
+    let mut app = TuiApp::new(source, TuiSortField::Id).with_config_path(tui_path.clone());
+    app.set_tab(TuiTab::Config);
+    app.refresh().await.expect("load config");
+
+    select_config_field(&mut app, ConfigField::GlobalMaxActiveTunnels);
+    app.config_editing = Some("55".to_string());
+    app.commit_config_edit()
+        .await
+        .expect("edit max_active_tunnels");
+    app.save_config_and_reload_with_report()
+        .await
+        .expect("save");
+
+    let daemon_saved = MainConfig::from_file(&daemon_path).expect("daemon toml");
+    assert_eq!(daemon_saved.global.max_active_tunnels, 55);
+    assert_eq!(
+        std::fs::read_to_string(&tui_path).expect("read tui-attached file"),
+        initial,
+        "TUI must not write its attached file independently; only the daemon persists"
+    );
+}
+
 #[test]
 fn test_tui_format_ago() {
     use crate::tui::ui::format_ago;

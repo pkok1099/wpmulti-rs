@@ -435,6 +435,28 @@ fn user_config_file(
     Some(home.join(".config").join("wpmulti").join("wpmulti.toml"))
 }
 
+/// Strip control characters from untrusted config-failure text so a crafted
+/// file name or parse error cannot inject ANSI/OSC sequences into a terminal
+/// (audit run-1 #56).
+fn strip_control_chars(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Write one quarantined `.conf` report to `out` with control characters
+/// stripped from both the path and the error text.
+pub(crate) fn write_skipped_tunnel_config_warning<W: Write>(
+    out: &mut W,
+    failure: &crate::config::TunnelLoadFailure,
+) {
+    let path = failure.path.display().to_string();
+    let _ = writeln!(
+        out,
+        "warning: skipping broken tunnel config '{}': {}",
+        strip_control_chars(&path),
+        strip_control_chars(&failure.error)
+    );
+}
+
 /// Report one quarantined `.conf` file on stderr. `tracing` is not
 /// usable here yet: `run`/`probe` print before logging is initialized,
 /// and `eprintln!` is banned by the repo lint config — the locked
@@ -442,12 +464,7 @@ fn user_config_file(
 /// stdout.
 fn warn_skipped_tunnel_config(failure: &crate::config::TunnelLoadFailure) {
     let mut err_out = std::io::stderr().lock();
-    let _ = writeln!(
-        err_out,
-        "warning: skipping broken tunnel config '{}': {}",
-        failure.path.display(),
-        failure.error
-    );
+    write_skipped_tunnel_config_warning(&mut err_out, failure);
 }
 
 /// Load tunnels for `run`, degraded (audit run-1,
@@ -470,7 +487,7 @@ fn load_tunnels_for_run(config_dir: &Path) -> Result<Vec<TunnelConfig>, String> 
             partial
                 .failures
                 .iter()
-                .map(|f| f.error.as_str())
+                .map(|f| strip_control_chars(&f.error))
                 .collect::<Vec<_>>()
                 .join("\n")
         ));
