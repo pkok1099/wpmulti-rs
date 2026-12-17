@@ -2466,6 +2466,29 @@ pub trait TunnelRouter: Send + Sync {
         false
     }
 
+    /// Credential-scope key for failed-auth accounting of `username` at
+    /// authentication time.
+    ///
+    /// The key must identify the *secret being guessed*, not attacker-chosen
+    /// input, so that rotating usernames or source IPs cannot reset the
+    /// aggregate budget against one password (audit run-1 #40). The default
+    /// scopes by username, which is correct for routers whose credentials
+    /// are bound to that username. Routers that accept one shared password
+    /// for arbitrary usernames (or that check a per-tunnel override selected
+    /// by the username) must override this to return the server-derived
+    /// identity, e.g. [`tunnel_auth_scope`] for a per-tunnel password or a
+    /// constant global scope for a shared password.
+    ///
+    /// Callers pass this scope to [`FailedAuthLimiter::reserve_attempt`] and
+    /// must use the same scope when clearing the record on success. A router
+    /// that defers the authoritative check to selection time should also
+    /// reserve the resolved tunnel's [`tunnel_auth_scope`] there before
+    /// verifying, and convert that reservation to fail/succeed with the
+    /// selection outcome.
+    fn failed_auth_scope(&self, username: &str) -> String {
+        auth_credential_scope(username)
+    }
+
     /// Record a blackhole session on `tunnel_id`: the client sent
     /// its request through this tunnel and received zero response
     /// bytes while the tunnel stayed silent. The router charges
@@ -2536,6 +2559,10 @@ impl<T: TunnelRouter + ?Sized> TunnelRouter for Arc<T> {
 
     fn defers_credential_check(&self, selector: &TunnelSelector) -> bool {
         (**self).defers_credential_check(selector)
+    }
+
+    fn failed_auth_scope(&self, username: &str) -> String {
+        (**self).failed_auth_scope(username)
     }
 
     fn record_tunnel_blackhole(&self, tunnel_id: &str) {
@@ -2648,41 +2675,188 @@ pub const FAILED_AUTH_WINDOW: Duration = Duration::from_secs(300);
 /// operator who mistypes is never locked out permanently.
 pub const FAILED_AUTH_BLOCK_DURATION: Duration = Duration::from_secs(60);
 
+/// Failed credential attempts tolerated against one credential scope across
+/// *all* source IPs inside [`FAILED_AUTH_WINDOW`] before that credential
+/// scope is temporarily blocked (audit run-1 #40).
+///
+/// The per-IP budget is [`MAX_FAILED_AUTH_ATTEMPTS`] guesses; an attacker
+/// rotating source addresses would otherwise get a fresh budget per address.
+/// The aggregate budget is deliberately higher than a single IP's so a
+/// handful of ordinary typos never reaches it, and its block is short and
+/// temporary; every credential scope (per tunnel id / global password) is
+/// tracked independently, so exhausting one scope does not lock out others.
+pub const MAX_FAILED_AUTH_ATTEMPTS_PER_CREDENTIAL: u32 = 20;
+
+/// How long one credential scope stays blocked after reaching
+/// [`MAX_FAILED_AUTH_ATTEMPTS_PER_CREDENTIAL`] failures across source IPs.
+///
+/// Kept shorter than the per-IP block: the aggregate scope is shared by
+/// legitimate clients, so an attacker must not be able to lock a credential
+/// out for long. It expires on its own and a valid credential clears it.
+pub const FAILED_AUTH_CREDENTIAL_BLOCK_DURATION: Duration = Duration::from_secs(30);
+
 /// Upper bound on tracked (source IP, credential scope) records: once
 /// exceeded, expired entries are dropped and the oldest remaining entry is
 /// evicted per new scope, so a spray of fresh IPs/usernames cannot grow the
 /// map without bound or turn accounting into quadratic work.
 const MAX_TRACKED_AUTH_SCOPES: usize = 4096;
 
-/// Per-source-IP failed-credential accounting shared by the SOCKS5,
-/// HTTP proxy, and Admin surfaces (audit run-3 #1).
+/// Per-source-IP and per-credential-scope failed-credential accounting shared
+/// by the SOCKS5, HTTP proxy, and Admin surfaces (audit run-3 #1, run-1 #40).
 ///
 /// Failures are scoped (per credential username and per resolved tunnel), so
 /// a successful authentication for one tunnel/credential never clears
-/// failures recorded against a different protected tunnel. `is_blocked(ip)`
-/// is true when any scope of that IP is in its block window.
+/// failures recorded against a different protected tunnel. Two budgets are
+/// enforced atomically:
+///
+/// * per `(source IP, scope)`: [`MAX_FAILED_AUTH_ATTEMPTS`] failures inside
+///   [`FAILED_AUTH_WINDOW`] block that IP/scope for
+///   [`FAILED_AUTH_BLOCK_DURATION`];
+/// * per `scope` across every IP: [`MAX_FAILED_AUTH_ATTEMPTS_PER_CREDENTIAL`]
+///   failures block that credential scope for
+///   [`FAILED_AUTH_CREDENTIAL_BLOCK_DURATION`], so rotating source addresses
+///   cannot reset the budget against one password.
+///
+/// Both budgets also account for reservations in flight. Callers must claim
+/// an attempt slot with [`FailedAuthLimiter::reserve_attempt`] *before*
+/// comparing the credential, then convert the returned
+/// [`FailedAuthAttemptGuard`] to [`FailedAuthAttemptGuard::fail`] or
+/// [`FailedAuthAttemptGuard::succeed`]. A reservation that is neither
+/// converted releases its in-flight slot without recording an outcome (use
+/// [`FailedAuthAttemptGuard::release`] for a provisional credential check
+/// that defers the authoritative verification to selection time). The lock
+/// is never held across an `.await`: every method is synchronous and short.
 ///
 /// Only attempts that actually present a credential are counted: an
 /// anonymous request (or a missing `Authorization` header) presents
-/// nothing to guess, so it neither counts nor is blocked. Callers
-/// check [`FailedAuthLimiter::is_blocked`] before verifying a
-/// presented credential, then record the outcome with the scoped
-/// note methods. The lock is never held across an `.await`: every method
-/// is synchronous and short.
+/// nothing to guess, so it neither counts nor is blocked.
 #[derive(Debug)]
 pub struct FailedAuthLimiter {
     max_failures: u32,
     window: Duration,
     block_duration: Duration,
-    state: Mutex<HashMap<IpAddr, HashMap<String, FailedAuthState>>>,
+    max_scope_failures: u32,
+    scope_block_duration: Duration,
+    state: Mutex<LimiterState>,
 }
 
-/// Failure record for one (source IP, scope).
+#[derive(Debug, Default)]
+struct LimiterState {
+    /// `(source IP, scope)` -> failure/in-flight accounting.
+    by_ip: HashMap<IpAddr, HashMap<String, FailedAuthState>>,
+    /// `scope` -> aggregate failure/in-flight accounting across all IPs.
+    by_scope: HashMap<String, FailedAuthState>,
+}
+
+/// Failure/reservation record for one accounting key.
 #[derive(Debug, Clone, Copy)]
 struct FailedAuthState {
     failures: u32,
     window_start: Instant,
     blocked_until: Option<Instant>,
+    /// Attempts that passed the limit check and are still being verified.
+    /// Counted against the budget so concurrent guesses cannot all pass the
+    /// check before any failure is recorded.
+    in_flight: u32,
+}
+
+impl FailedAuthState {
+    fn new(now: Instant) -> Self {
+        Self {
+            failures: 0,
+            window_start: now,
+            blocked_until: None,
+            in_flight: 0,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.failures == 0 && self.in_flight == 0 && self.blocked_until.is_none()
+    }
+
+    /// Reset an expired block/window and report whether one more attempt may
+    /// be admitted given `failures + in_flight`.
+    fn allows_attempt(&mut self, now: Instant, window: Duration, max_failures: u32) -> bool {
+        if let Some(until) = self.blocked_until {
+            if now < until {
+                return false;
+            }
+            // Block expired: clean slate, the next attempt starts over.
+            self.failures = 0;
+            self.window_start = now;
+            self.blocked_until = None;
+        } else if now.saturating_duration_since(self.window_start) >= window {
+            self.failures = 0;
+            self.window_start = now;
+        }
+        self.failures.saturating_add(self.in_flight) < max_failures
+    }
+
+    fn is_blocked(&self, now: Instant) -> bool {
+        self.blocked_until.is_some_and(|until| now < until)
+    }
+}
+
+/// RAII reservation for one credential-verification attempt.
+///
+/// While this guard is alive the attempt counts against both the per-IP and
+/// the per-credential-scope budgets (see [`FailedAuthLimiter`]). Convert it
+/// with exactly one of:
+///
+/// * [`Self::fail`] — the presented credential was rejected;
+/// * [`Self::succeed`] — the credential was accepted and the scope's
+///   failure record should be cleared;
+/// * [`Self::release`] — release the reservation without recording an
+///   outcome (e.g. a provisional check whose authoritative verification is
+///   deferred to selection time).
+///
+/// Dropping the guard without converting it releases the reservation without
+/// recording an outcome, so an early return or cancelled future can never
+/// leak an in-flight slot.
+pub struct FailedAuthAttemptGuard<'a> {
+    limiter: &'a FailedAuthLimiter,
+    ip: IpAddr,
+    scope: String,
+    completed: bool,
+}
+
+impl std::fmt::Debug for FailedAuthAttemptGuard<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FailedAuthAttemptGuard")
+            .field("ip", &self.ip)
+            .field("scope", &self.scope)
+            .field("completed", &self.completed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FailedAuthAttemptGuard<'_> {
+    /// Record that the reserved credential attempt was rejected.
+    pub fn fail(mut self) {
+        self.completed = true;
+        self.limiter.complete_failure(self.ip, &self.scope, true);
+    }
+
+    /// Record that the reserved credential attempt succeeded, clearing this
+    /// scope's failure record for this IP and across IPs.
+    pub fn succeed(mut self) {
+        self.completed = true;
+        self.limiter.complete_success(self.ip, &self.scope, true);
+    }
+
+    /// Release the reserved slot without recording a failure or success.
+    pub fn release(mut self) {
+        self.completed = true;
+        self.limiter.release_reservation(self.ip, &self.scope);
+    }
+}
+
+impl Drop for FailedAuthAttemptGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.limiter.release_reservation(self.ip, &self.scope);
+        }
+    }
 }
 
 impl Default for FailedAuthLimiter {
@@ -2698,18 +2872,43 @@ impl FailedAuthLimiter {
             max_failures: MAX_FAILED_AUTH_ATTEMPTS,
             window: FAILED_AUTH_WINDOW,
             block_duration: FAILED_AUTH_BLOCK_DURATION,
-            state: Mutex::new(HashMap::new()),
+            max_scope_failures: MAX_FAILED_AUTH_ATTEMPTS_PER_CREDENTIAL,
+            scope_block_duration: FAILED_AUTH_CREDENTIAL_BLOCK_DURATION,
+            state: Mutex::new(LimiterState::default()),
         }
     }
 
     /// Limiter with explicit limits (tests: short windows/blocks keep
     /// expiry tests fast instead of waiting out production durations).
+    ///
+    /// The aggregate per-credential budget defaults to four times
+    /// `max_failures` (never below `max_failures`) and uses the same block
+    /// duration.
     pub fn with_limits(max_failures: u32, window: Duration, block_duration: Duration) -> Self {
+        Self::with_scope_limits(
+            max_failures,
+            window,
+            block_duration,
+            max_failures.saturating_mul(4).max(max_failures),
+            block_duration,
+        )
+    }
+
+    /// Limiter with explicit per-IP and per-credential-scope limits.
+    pub fn with_scope_limits(
+        max_failures: u32,
+        window: Duration,
+        block_duration: Duration,
+        max_scope_failures: u32,
+        scope_block_duration: Duration,
+    ) -> Self {
         Self {
             max_failures,
             window,
             block_duration,
-            state: Mutex::new(HashMap::new()),
+            max_scope_failures,
+            scope_block_duration,
+            state: Mutex::new(LimiterState::default()),
         }
     }
 
@@ -2718,7 +2917,7 @@ impl FailedAuthLimiter {
     pub fn is_blocked(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
         let mut state = self.state.lock();
-        let Some(scopes) = state.get_mut(&ip) else {
+        let Some(scopes) = state.by_ip.get_mut(&ip) else {
             return false;
         };
         let mut blocked = false;
@@ -2728,34 +2927,129 @@ impl FailedAuthLimiter {
                     blocked = true;
                     true
                 } else {
-                    false
+                    entry.in_flight > 0
                 }
             }
-            None => entry.window_start + self.window > now,
+            None => entry.window_start + self.window > now || entry.in_flight > 0,
         });
         if scopes.is_empty() {
-            state.remove(&ip);
+            state.by_ip.remove(&ip);
         }
         blocked
+    }
+
+    /// Atomically check both budgets and reserve one verification slot for
+    /// `(ip, scope)`.
+    ///
+    /// Returns `None` when the IP/scope or the credential scope is blocked,
+    /// or when its budget is already used up by recorded failures plus
+    /// attempts still in flight. Otherwise the returned guard must be
+    /// converted to [`FailedAuthAttemptGuard::fail`] or
+    /// [`FailedAuthAttemptGuard::succeed`] (or [`FailedAuthAttemptGuard::release`]
+    /// for a provisional check that will be verified again at selection
+    /// time).
+    ///
+    /// This replaces the racy `is_blocked(ip)` + verify + `note_failure`
+    /// sequence: a burst of concurrent connections can now claim at most the
+    /// remaining budget before any of them verifies (audit run-1 #45).
+    pub fn reserve_attempt(&self, ip: IpAddr, scope: &str) -> Option<FailedAuthAttemptGuard<'_>> {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        self.prune_and_bound(&mut state.by_ip, now);
+        self.prune_and_bound_scopes(&mut state.by_scope, now);
+
+        let scope_ok = {
+            let entry = state
+                .by_scope
+                .entry(scope.to_owned())
+                .or_insert_with(|| FailedAuthState::new(now));
+            let allowed = entry.allows_attempt(now, self.window, self.max_scope_failures);
+            if allowed {
+                entry.in_flight = entry.in_flight.saturating_add(1);
+            }
+            allowed
+        };
+        if !scope_ok {
+            if state
+                .by_scope
+                .get(scope)
+                .is_some_and(FailedAuthState::is_idle)
+            {
+                state.by_scope.remove(scope);
+            }
+            return None;
+        }
+
+        let ip_ok = {
+            let scopes = state.by_ip.entry(ip).or_default();
+            let entry = scopes
+                .entry(scope.to_owned())
+                .or_insert_with(|| FailedAuthState::new(now));
+            let allowed = entry.allows_attempt(now, self.window, self.max_failures);
+            if allowed {
+                entry.in_flight = entry.in_flight.saturating_add(1);
+            }
+            allowed
+        };
+        if !ip_ok {
+            // Roll back the aggregate reservation taken above.
+            if let Some(entry) = state.by_scope.get_mut(scope) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+            }
+            if state
+                .by_scope
+                .get(scope)
+                .is_some_and(FailedAuthState::is_idle)
+            {
+                state.by_scope.remove(scope);
+            }
+            if let Some(scopes) = state.by_ip.get_mut(&ip) {
+                if scopes.get(scope).is_some_and(FailedAuthState::is_idle) {
+                    scopes.remove(scope);
+                }
+                if scopes.is_empty() {
+                    state.by_ip.remove(&ip);
+                }
+            }
+            return None;
+        }
+
+        Some(FailedAuthAttemptGuard {
+            limiter: self,
+            ip,
+            scope: scope.to_owned(),
+            completed: false,
+        })
     }
 
     /// Legacy whole-IP clear (used by tests and non-scoped callers): clears
     /// every failure record for `ip`.
     pub fn note_success(&self, ip: IpAddr) {
-        self.state.lock().remove(&ip);
+        let mut state = self.state.lock();
+        let Some(scopes) = state.by_ip.remove(&ip) else {
+            return;
+        };
+        for (scope, entry) in scopes {
+            if let Some(aggregate) = state.by_scope.get_mut(&scope) {
+                aggregate.failures = aggregate.failures.saturating_sub(entry.failures);
+                if aggregate.failures < self.max_scope_failures {
+                    aggregate.blocked_until = None;
+                }
+            }
+            if state
+                .by_scope
+                .get(&scope)
+                .is_some_and(FailedAuthState::is_idle)
+            {
+                state.by_scope.remove(&scope);
+            }
+        }
     }
 
     /// Clear only the failure record for `ip` in `scope`, leaving failures
     /// recorded against other tunnels/credentials untouched.
     pub fn note_success_scoped(&self, ip: IpAddr, scope: &str) {
-        let mut state = self.state.lock();
-        let Some(scopes) = state.get_mut(&ip) else {
-            return;
-        };
-        scopes.remove(scope);
-        if scopes.is_empty() {
-            state.remove(&ip);
-        }
+        self.complete_success(ip, scope, false);
     }
 
     /// Legacy whole-IP failure record (default scope), used by tests and
@@ -2769,41 +3063,168 @@ impl FailedAuthLimiter {
     /// An already blocked record keeps its original block — hammering during
     /// the block does not extend it.
     pub fn note_failure_scoped(&self, ip: IpAddr, scope: &str) {
+        self.complete_failure(ip, scope, false);
+    }
+
+    /// Record one failed attempt against `(ip, scope)` and the aggregate
+    /// credential scope. `release_in_flight` converts a reservation held by
+    /// the caller; public note methods pass `false`.
+    fn complete_failure(&self, ip: IpAddr, scope: &str, release_in_flight: bool) {
         let now = Instant::now();
         let mut state = self.state.lock();
-        self.prune_and_bound(&mut state, now);
-        let scopes = state.entry(ip).or_default();
-        let entry = scopes.entry(scope.to_string()).or_insert(FailedAuthState {
-            failures: 0,
-            window_start: now,
-            blocked_until: None,
-        });
-        if let Some(until) = entry.blocked_until {
-            if now < until {
-                return;
+        self.prune_and_bound(&mut state.by_ip, now);
+        self.prune_and_bound_scopes(&mut state.by_scope, now);
+
+        // Per-IP accounting.
+        let (ip_blocked_now, ip_newly_blocked, ip_failures) = {
+            let scopes = state.by_ip.entry(ip).or_default();
+            let entry = scopes
+                .entry(scope.to_owned())
+                .or_insert_with(|| FailedAuthState::new(now));
+            if release_in_flight {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
             }
-            // Block expired: clean slate, the next failure starts over.
-            entry.failures = 0;
-            entry.window_start = now;
-            entry.blocked_until = None;
+            if entry.is_blocked(now) {
+                // Already blocked: hammering does not extend the block and
+                // must not count toward the aggregate budget either (a
+                // single blocked IP must not be able to lock out others).
+                (true, false, entry.failures)
+            } else {
+                if entry.blocked_until.is_some() {
+                    // Block expired: clean slate, the next failure starts over.
+                    entry.failures = 0;
+                    entry.window_start = now;
+                    entry.blocked_until = None;
+                } else if now.saturating_duration_since(entry.window_start) >= self.window {
+                    entry.failures = 0;
+                    entry.window_start = now;
+                }
+                entry.failures = entry.failures.saturating_add(1);
+                let newly_blocked = entry.failures >= self.max_failures;
+                if newly_blocked {
+                    entry.blocked_until = Some(now + self.block_duration);
+                }
+                (false, newly_blocked, entry.failures)
+            }
+        };
+
+        // Aggregate per-credential-scope accounting.
+        let (scope_newly_blocked, scope_failures) = {
+            let entry = state
+                .by_scope
+                .entry(scope.to_owned())
+                .or_insert_with(|| FailedAuthState::new(now));
+            if release_in_flight {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+            }
+            if ip_blocked_now || entry.is_blocked(now) {
+                (false, entry.failures)
+            } else {
+                if entry.blocked_until.is_some() {
+                    entry.failures = 0;
+                    entry.window_start = now;
+                    entry.blocked_until = None;
+                } else if now.saturating_duration_since(entry.window_start) >= self.window {
+                    entry.failures = 0;
+                    entry.window_start = now;
+                }
+                entry.failures = entry.failures.saturating_add(1);
+                let newly_blocked = entry.failures >= self.max_scope_failures;
+                if newly_blocked {
+                    entry.blocked_until = Some(now + self.scope_block_duration);
+                }
+                (newly_blocked, entry.failures)
+            }
+        };
+
+        // Drop entries that carry no state so a spray of fresh keys cannot
+        // retain empty records.
+        if let Some(scopes) = state.by_ip.get_mut(&ip) {
+            if scopes.get(scope).is_some_and(FailedAuthState::is_idle) {
+                scopes.remove(scope);
+            }
+            if scopes.is_empty() {
+                state.by_ip.remove(&ip);
+            }
         }
-        if entry.window_start.elapsed() >= self.window {
-            entry.failures = 0;
-            entry.window_start = now;
+        if state
+            .by_scope
+            .get(scope)
+            .is_some_and(FailedAuthState::is_idle)
+        {
+            state.by_scope.remove(scope);
         }
-        entry.failures = entry.failures.saturating_add(1);
-        let newly_blocked = entry.failures >= self.max_failures;
-        if newly_blocked {
-            entry.blocked_until = Some(now + self.block_duration);
-        }
-        let failures = entry.failures;
+
         // Release the lock before logging.
         drop(state);
-        if newly_blocked {
+        if ip_newly_blocked {
             tracing::warn!(
-                "auth rate limit: {ip} blocked for {}s after {failures} failed attempts",
+                "auth rate limit: {ip} blocked for {}s after {ip_failures} failed attempts",
                 self.block_duration.as_secs(),
             );
+        }
+        if scope_newly_blocked {
+            tracing::warn!(
+                "auth rate limit: credential scope '{scope}' blocked across source IPs for {}s after {scope_failures} failed attempts",
+                self.scope_block_duration.as_secs(),
+            );
+        }
+    }
+
+    /// Record a successful authentication and clear only this scope's failure
+    /// record (per IP and across IPs). `release_in_flight` converts a
+    /// reservation held by the caller; public note methods pass `false`.
+    fn complete_success(&self, ip: IpAddr, scope: &str, release_in_flight: bool) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        if let Some(scopes) = state.by_ip.get_mut(&ip) {
+            if let Some(entry) = scopes.get_mut(scope) {
+                if release_in_flight {
+                    entry.in_flight = entry.in_flight.saturating_sub(1);
+                }
+                entry.failures = 0;
+                entry.blocked_until = None;
+                entry.window_start = now;
+                if entry.in_flight == 0 {
+                    scopes.remove(scope);
+                }
+            }
+            if scopes.is_empty() {
+                state.by_ip.remove(&ip);
+            }
+        }
+        if let Some(entry) = state.by_scope.get_mut(scope) {
+            if release_in_flight {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+            }
+            entry.failures = 0;
+            entry.blocked_until = None;
+            entry.window_start = now;
+            if entry.in_flight == 0 {
+                state.by_scope.remove(scope);
+            }
+        }
+    }
+
+    /// Release a reservation without recording an outcome.
+    fn release_reservation(&self, ip: IpAddr, scope: &str) {
+        let mut state = self.state.lock();
+        if let Some(scopes) = state.by_ip.get_mut(&ip) {
+            if let Some(entry) = scopes.get_mut(scope) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+                if entry.is_idle() {
+                    scopes.remove(scope);
+                }
+            }
+            if scopes.is_empty() {
+                state.by_ip.remove(&ip);
+            }
+        }
+        if let Some(entry) = state.by_scope.get_mut(scope) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            if entry.is_idle() {
+                state.by_scope.remove(scope);
+            }
         }
     }
 
@@ -2818,8 +3239,8 @@ impl FailedAuthLimiter {
         if total >= MAX_TRACKED_AUTH_SCOPES {
             state.retain(|_, scopes| {
                 scopes.retain(|_, entry| match entry.blocked_until {
-                    Some(until) => until > now,
-                    None => entry.window_start + self.window > now,
+                    Some(until) => until > now || entry.in_flight > 0,
+                    None => entry.window_start + self.window > now || entry.in_flight > 0,
                 });
                 !scopes.is_empty()
             });
@@ -2846,6 +3267,29 @@ impl FailedAuthLimiter {
             total = total.saturating_sub(1);
         }
     }
+
+    /// Drop expired aggregate credential-scope records and keep the map
+    /// bounded, mirroring [`Self::prune_and_bound`].
+    fn prune_and_bound_scopes(&self, state: &mut HashMap<String, FailedAuthState>, now: Instant) {
+        if state.len() >= MAX_TRACKED_AUTH_SCOPES {
+            state.retain(|_, entry| match entry.blocked_until {
+                Some(until) => until > now || entry.in_flight > 0,
+                None => entry.window_start + self.window > now || entry.in_flight > 0,
+            });
+        }
+        while state.len() >= MAX_TRACKED_AUTH_SCOPES {
+            let oldest = state
+                .iter()
+                .filter(|(_, entry)| entry.in_flight == 0)
+                .min_by_key(|(_, entry)| entry.window_start)
+                .or_else(|| state.iter().min_by_key(|(_, entry)| entry.window_start))
+                .map(|(scope, _)| scope.clone());
+            let Some(scope) = oldest else {
+                break;
+            };
+            state.remove(&scope);
+        }
+    }
 }
 
 /// Scope key for an authentication-time (username/password) failure.
@@ -2856,6 +3300,12 @@ pub(crate) fn auth_credential_scope(username: &str) -> String {
 /// Scope key for a selection-time failure against a resolved tunnel.
 pub(crate) fn tunnel_auth_scope(tunnel_id: &str) -> String {
     format!("tunnel:{tunnel_id}")
+}
+
+/// Scope key for a dedicated listener's own credential pair (not the shared
+/// per-tunnel password, which would otherwise share its aggregate budget).
+pub(crate) fn dedicated_auth_scope(tunnel_id: &str) -> String {
+    format!("dedicated:{tunnel_id}")
 }
 
 /// Process-wide failed-credential accounting shared by the SOCKS5,
@@ -2984,6 +3434,18 @@ impl TunnelRouter for SingleTunnelRouter {
             }
         } else {
             Ok(TunnelSelector::ById(self.tunnel_id.clone()))
+        }
+    }
+
+    fn failed_auth_scope(&self, _username: &str) -> String {
+        if self.auth.is_some() {
+            // A dedicated listener's single credential pair is one secret;
+            // guessing it from rotating addresses must share one budget.
+            dedicated_auth_scope(&self.tunnel_id)
+        } else {
+            // No password is configured, so any presented credential is
+            // accepted; keep the scope distinct and harmless.
+            "anonymous".to_string()
         }
     }
 
@@ -3180,6 +3642,23 @@ impl TunnelRouter for PoolRouter {
         .authenticate(credentials)
     }
 
+    fn failed_auth_scope(&self, username: &str) -> String {
+        match self.auth_mode {
+            AuthMode::None => auth_credential_scope(username),
+            AuthMode::Global => "global".to_string(),
+            AuthMode::PerTunnel => {
+                let selector = TunnelSelector::parse(username);
+                if let TunnelSelector::ById(id) = &selector
+                    && self.per_tunnel_passwords.read().contains_key(id)
+                {
+                    return tunnel_auth_scope(id);
+                }
+                // The check falls back to the shared global password.
+                "global".to_string()
+            }
+        }
+    }
+
     fn select_tunnel<'a>(
         &'a self,
         selector: &'a TunnelSelector,
@@ -3281,5 +3760,146 @@ impl TunnelRouter for PoolRouter {
                 PoolStrategy::RoundRobin | PoolStrategy::LeastConn => "round_robin",
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod failed_auth_limiter_tests {
+    use super::*;
+
+    fn ip(last_octet: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, last_octet))
+    }
+
+    #[test]
+    fn reservation_counts_in_flight_attempts_against_the_budget() {
+        let limiter =
+            FailedAuthLimiter::with_limits(3, Duration::from_secs(60), Duration::from_secs(60));
+        let source = ip(2);
+        // Claim the whole per-IP budget without recording any failure yet.
+        let first = limiter.reserve_attempt(source, "tunnel:a").unwrap();
+        let second = limiter.reserve_attempt(source, "tunnel:a").unwrap();
+        let third = limiter.reserve_attempt(source, "tunnel:a").unwrap();
+        assert!(
+            limiter.reserve_attempt(source, "tunnel:a").is_none(),
+            "a concurrent burst must not get more slots than the threshold"
+        );
+        // The aggregate budget is untouched by these three (limit is 4x).
+        assert!(limiter.reserve_attempt(ip(3), "tunnel:a").is_some());
+        // Dropping an unconverted guard releases its slot without a failure.
+        drop(first);
+        drop(second);
+        drop(third);
+        assert!(!limiter.is_blocked(source));
+        assert!(limiter.reserve_attempt(source, "tunnel:a").is_some());
+    }
+
+    #[test]
+    fn reservation_converts_to_failure_and_success() {
+        let limiter =
+            FailedAuthLimiter::with_limits(2, Duration::from_secs(60), Duration::from_secs(60));
+        let source = ip(2);
+        limiter.reserve_attempt(source, "tunnel:a").unwrap().fail();
+        limiter.reserve_attempt(source, "tunnel:a").unwrap().fail();
+        assert!(limiter.is_blocked(source));
+        assert!(limiter.reserve_attempt(source, "tunnel:a").is_none());
+
+        let limiter =
+            FailedAuthLimiter::with_limits(2, Duration::from_secs(60), Duration::from_secs(60));
+        limiter.reserve_attempt(source, "tunnel:a").unwrap().fail();
+        assert!(!limiter.is_blocked(source));
+        limiter
+            .reserve_attempt(source, "tunnel:a")
+            .unwrap()
+            .succeed();
+        assert!(!limiter.is_blocked(source));
+        // A success cleared the previous failure's budget.
+        limiter.reserve_attempt(source, "tunnel:a").unwrap().fail();
+        assert!(!limiter.is_blocked(source));
+    }
+
+    #[test]
+    fn aggregate_credential_budget_blocks_rotating_source_ips() {
+        // Audit run-1 #40: each fresh source IP has its own per-IP budget,
+        // but all of them share one budget per credential scope.
+        let limiter = FailedAuthLimiter::with_scope_limits(
+            5,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            3,
+            Duration::from_secs(60),
+        );
+        let scope = "global";
+        for source in [ip(10), ip(11), ip(12)] {
+            limiter.reserve_attempt(source, scope).unwrap().fail();
+        }
+        // No individual IP is blocked and the fourth IP is fresh, yet the
+        // shared credential scope has exhausted its aggregate budget.
+        assert!(!limiter.is_blocked(ip(10)));
+        assert!(
+            limiter.reserve_attempt(ip(13), scope).is_none(),
+            "rotating source IPs must not get a fresh budget against one secret"
+        );
+        // Other credential scopes remain usable (no global lockout).
+        assert!(limiter.reserve_attempt(ip(13), "tunnel:other").is_some());
+    }
+
+    #[test]
+    fn aggregate_credential_block_expires_and_success_clears_it() {
+        let limiter = FailedAuthLimiter::with_scope_limits(
+            5,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            2,
+            Duration::from_millis(100),
+        );
+        limiter.reserve_attempt(ip(10), "global").unwrap().fail();
+        limiter.reserve_attempt(ip(11), "global").unwrap().fail();
+        assert!(limiter.reserve_attempt(ip(12), "global").is_none());
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            limiter.reserve_attempt(ip(12), "global").is_some(),
+            "the aggregate block must be temporary"
+        );
+
+        // A valid credential clears the aggregate failure record.
+        let limiter = FailedAuthLimiter::with_scope_limits(
+            5,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            3,
+            Duration::from_secs(60),
+        );
+        limiter.reserve_attempt(ip(10), "global").unwrap().fail();
+        limiter.reserve_attempt(ip(11), "global").unwrap().fail();
+        limiter.reserve_attempt(ip(12), "global").unwrap().succeed();
+        limiter.reserve_attempt(ip(13), "global").unwrap().fail();
+        limiter.reserve_attempt(ip(14), "global").unwrap().fail();
+        // Still below the aggregate threshold because success cleared the
+        // two earlier failures.
+        assert!(limiter.reserve_attempt(ip(15), "global").is_some());
+    }
+
+    #[test]
+    fn shared_password_routers_derive_one_scope_regardless_of_username() {
+        // Global auth accepts any username for the same password; scoping by
+        // username would let an attacker rotate usernames to reset the
+        // aggregate budget.
+        let router = PoolRouter::new(PoolStrategy::RoundRobin, false)
+            .with_auth(AuthMode::Global, Some("shared-secret".to_string()));
+        assert_eq!(router.failed_auth_scope("alice"), "global");
+        assert_eq!(router.failed_auth_scope("bob"), "global");
+
+        let mut overrides = HashMap::new();
+        overrides.insert("tunnel-1".to_string(), "tunnel-secret".to_string());
+        let router = PoolRouter::new(PoolStrategy::RoundRobin, false)
+            .with_auth(AuthMode::PerTunnel, Some("shared-secret".to_string()))
+            .with_per_tunnel_passwords(overrides);
+        assert_eq!(
+            router.failed_auth_scope("tunnel-1"),
+            tunnel_auth_scope("tunnel-1")
+        );
+        assert_eq!(router.failed_auth_scope("tunnel-2"), "global");
+        assert_eq!(router.failed_auth_scope("tag:web"), "global");
     }
 }

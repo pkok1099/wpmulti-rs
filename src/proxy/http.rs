@@ -384,7 +384,8 @@ where
 }
 
 /// Verify presented HTTP proxy credentials, with per-source-IP
-/// failed-attempt accounting (audit run-3 #1).
+/// and per-credential-scope failed-attempt accounting (audit run-3 #1,
+/// run-1 #40) plus atomic attempt reservation (audit run-1 #45).
 ///
 /// Returns `Ok(None)` after writing the rejection when the attempt
 /// must not proceed: `407` for a wrong or missing credential, `429`
@@ -397,11 +398,16 @@ async fn authenticate_http_client<S: AsyncRead + AsyncWrite + Unpin>(
     cred_refs: Option<(&str, &str)>,
     peer_ip: Option<IpAddr>,
 ) -> io::Result<Option<TunnelSelector>> {
-    let presented = cred_refs.is_some();
-    if let Some(ip) = peer_ip
-        && presented
-        && SHARED_FAILED_AUTH_LIMITER.is_blocked(ip)
-    {
+    // Reserve before comparing the credential: checking first and recording
+    // later let concurrent connections all pass the check. The scope is the
+    // server-derived credential identity so rotating source IPs consume one
+    // shared per-secret budget.
+    let scope = cred_refs.map(|(username, _)| router.failed_auth_scope(username));
+    let reservation = match (peer_ip, scope.as_deref()) {
+        (Some(ip), Some(scope)) => Some(SHARED_FAILED_AUTH_LIMITER.reserve_attempt(ip, scope)),
+        _ => None,
+    };
+    if matches!(reservation, Some(None)) {
         let resp = "HTTP/1.1 429 Too Many Requests\r\n\
                     Content-Length: 0\r\n\
                     Connection: close\r\n\r\n";
@@ -410,12 +416,8 @@ async fn authenticate_http_client<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(None);
     }
     let Ok(selector) = router.authenticate(cred_refs) else {
-        if let Some(ip) = peer_ip
-            && presented
-        {
-            let username = cred_refs.map_or("", |(u, _)| u);
-            SHARED_FAILED_AUTH_LIMITER
-                .note_failure_scoped(ip, &crate::proxy::router::auth_credential_scope(username));
+        if let Some(guard) = reservation.flatten() {
+            guard.fail();
         }
         let resp = "HTTP/1.1 407 Proxy Authentication Required\r\n\
                     Proxy-Authenticate: Basic realm=\"wpmulti\"\r\n\
@@ -425,13 +427,15 @@ async fn authenticate_http_client<S: AsyncRead + AsyncWrite + Unpin>(
         stream.flush().await?;
         return Ok(None);
     };
-    if let Some(ip) = peer_ip
-        && presented
-        && !router.defers_credential_check(&selector)
-    {
-        let username = cred_refs.map_or("", |(u, _)| u);
-        SHARED_FAILED_AUTH_LIMITER
-            .note_success_scoped(ip, &crate::proxy::router::auth_credential_scope(username));
+    if let Some(guard) = reservation.flatten() {
+        // A provisional acceptance (per-tunnel mode, selector resolved
+        // later) must not clear the source's record; selection time will
+        // reserve and record the authoritative check.
+        if router.defers_credential_check(&selector) {
+            guard.release();
+        } else {
+            guard.succeed();
+        }
     }
     Ok(Some(selector))
 }
