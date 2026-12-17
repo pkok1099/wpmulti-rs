@@ -29,7 +29,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::netstack::dns::{
-    DnsLruCache, QueryType, build_query, front_dns_cache_key, parse_response,
+    DnsError, DnsLruCache, QueryType, build_query, front_dns_cache_key, parse_response,
 };
 use crate::netstack::tun::{DnsResolveFuture, DnsResolveOutcome, DnsResolver};
 use crate::proxy::router::DynStream;
@@ -225,9 +225,23 @@ impl DohClient {
         else {
             return Ok(None);
         };
-        let Ok((ips, ttl)) = parse_response(&message, id) else {
-            return Ok(None);
+        let (ips, ttl) = match parse_response(&message, id) {
+            Ok(parsed) => parsed,
+            // Authenticated negative answers are answers: cache them and
+            // return NODATA/NXDOMAIN instead of treating them as transient
+            // failures that would forward the query as plaintext DNS.
+            Err(DnsError::NxDomain | DnsError::NoAddressesFound) => {
+                self.cache.insert_negative(key, 30);
+                return Ok(Some((Vec::new(), 30)));
+            }
+            Err(_) => return Ok(None),
         };
+        // Never cache or return forbidden destinations (loopback, private,
+        // link-local, mapped/compatible IPv4 forms, ...) from DoH answers.
+        let ips: Vec<IpAddr> = ips
+            .into_iter()
+            .filter(|ip| !crate::proxy::router::is_forbidden_destination_ip(*ip))
+            .collect();
         if ips.is_empty() {
             self.cache.insert_negative(key, 30);
             return Ok(Some((Vec::new(), 30)));
@@ -251,8 +265,12 @@ impl DohClient {
             };
             let mut reader = BufReader::new(current);
             match exchange_http(&mut reader, query).await {
-                Ok(message) => {
-                    *self.conn.lock().await = Some(reader.into_inner());
+                Ok((message, connection_close)) => {
+                    // Honor Connection: close: drop the stream instead of
+                    // pooling a peer that asked us to stop using it.
+                    if !connection_close {
+                        *self.conn.lock().await = Some(reader.into_inner());
+                    }
                     return Ok(message);
                 }
                 Err(e) => {
@@ -320,7 +338,10 @@ fn next_query_id() -> u16 {
 /// as `application/dns-message`, read the HTTP/1.1 response, return
 /// its body (the DNS response message). Used over the TLS connection
 /// in production and over plain TCP in tests.
-pub(crate) async fn exchange_http<S>(stream: &mut S, query: &[u8]) -> Result<Vec<u8>, DohError>
+pub(crate) async fn exchange_http<S>(
+    stream: &mut S,
+    query: &[u8],
+) -> Result<(Vec<u8>, bool), DohError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -344,9 +365,13 @@ where
         }
         let n = stream.read(&mut byte).await?;
         if n == 0 {
-            return Err(DohError::Http(
-                "connection closed during headers".to_string(),
-            ));
+            // Clean EOF on a stale pooled connection: classify as I/O so
+            // `exchange` reconnects once on a fresh TLS stream instead of
+            // downgrading the next query to plaintext.
+            return Err(DohError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "DoH connection closed during headers",
+            )));
         }
         head.push(byte[0]);
     }
@@ -363,6 +388,7 @@ where
     }
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut connection_close = false;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -370,11 +396,16 @@ where
         match name.trim().to_ascii_lowercase().as_str() {
             "content-length" => content_length = value.trim().parse().ok(),
             "transfer-encoding" if value.trim().eq_ignore_ascii_case("chunked") => chunked = true,
+            "connection" => {
+                connection_close = value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"));
+            }
             _ => {}
         }
     }
-    if chunked {
-        read_chunked_body(stream).await
+    let body = if chunked {
+        read_chunked_body(stream).await?
     } else {
         let len = content_length
             .ok_or_else(|| DohError::Http("no content-length or chunked body".to_string()))?;
@@ -383,8 +414,9 @@ where
         }
         let mut body = vec![0u8; len];
         stream.read_exact(&mut body).await?;
-        Ok(body)
-    }
+        body
+    };
+    Ok((body, connection_close))
 }
 
 /// Read an HTTP/1.1 chunked body.

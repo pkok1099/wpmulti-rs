@@ -716,6 +716,10 @@ fn failover_terminal_error(
 
 /// Inner connect loop for [`connect_via_router`]; fills `trace` as it
 /// goes (pre-resolve timing, final attempt's race legs).
+#[allow(
+    clippy::too_many_lines,
+    reason = "connect path keeps pre-resolve, failover loop, hedge launch and trace recording in one flow"
+)]
 async fn connect_via_router_inner(
     router: &Arc<dyn TunnelRouter>,
     selector: &TunnelSelector,
@@ -724,13 +728,10 @@ async fn connect_via_router_inner(
     exclude_tunnel: Option<&str>,
     trace: &mut ConnectTrace,
 ) -> Result<(DynStream, Option<String>), RouterConnectError> {
-    // Select the tunnel — and verify the caller's credentials against
-    // it — BEFORE any DNS leaves the daemon; see
-    // `preresolve_on_selected_live_tunnel` for why.
+    // Select and verify the tunnel before any DNS leaves the daemon.
     let mut preselected =
         preresolve_on_selected_live_tunnel(router, selector, target, caller, exclude_tunnel, trace)
             .await?;
-
     let max_attempts = if matches!(selector, TunnelSelector::ById(_)) {
         1
     } else {
@@ -748,9 +749,7 @@ async fn connect_via_router_inner(
         }
         attempts_run += 1;
         trace.attempts = attempts_run;
-        // First attempt dials the pre-resolve tunnel (see
-        // `preresolve_on_selected_live_tunnel`); later attempts and
-        // IP targets select fresh.
+        // First attempt dials the pre-resolve tunnel; later attempts select fresh.
         let target_tunnel = match preselected.take() {
             Some(t) => t,
             None => match router
@@ -804,6 +803,7 @@ async fn connect_via_router_inner(
                 selector,
                 target,
                 credentials: caller.credentials,
+                peer_ip: caller.peer_ip,
                 exclude_tunnel,
                 deadline: failover_deadline,
                 attempt,
@@ -1285,6 +1285,7 @@ struct LegRace<'a> {
     selector: &'a TunnelSelector,
     target: &'a TargetAddr,
     credentials: Option<(&'a str, &'a str)>,
+    peer_ip: Option<IpAddr>,
     exclude_tunnel: Option<&'a str>,
     deadline: tokio::time::Instant,
     attempt: usize,
@@ -1429,7 +1430,7 @@ impl LegRace<'_> {
         for _ in 0..MAX_RACE_SELECT_TRIES {
             let Ok(target) = self
                 .router
-                .select_tunnel(self.selector, self.credentials)
+                .select_tunnel_for_peer(self.selector, self.credentials, self.peer_ip)
                 .await
             else {
                 continue;
@@ -2021,17 +2022,22 @@ pub(crate) struct DialStages {
 /// the excluded one exists (a `ById` selector, or a one-tunnel pool),
 /// so the caller can tell "no different tunnel" apart from a dial
 /// failure. `stages` records where the dial got to (fix15).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "replay dial carries the full connect context (router, selector, target, credentials, exclusion, peer IP, stages)"
+)]
 pub(crate) async fn connect_direct(
     router: &Arc<dyn TunnelRouter>,
     selector: &TunnelSelector,
     target: &TargetAddr,
     credentials: Option<(&str, &str)>,
     exclude_tunnel: Option<&str>,
+    peer_ip: Option<IpAddr>,
     stages: &mut DialStages,
 ) -> Result<(DynStream, Option<String>), RouterConnectError> {
     for attempt in 1..=MAX_RACE_SELECT_TRIES {
         let target_tunnel = router
-            .select_tunnel(selector, credentials)
+            .select_tunnel_for_peer(selector, credentials, peer_ip)
             .await
             .map_err(RouterConnectError::SelectTunnel)?;
         let id = target_tunnel.tunnel_id().map(str::to_string);
@@ -3095,7 +3101,7 @@ impl PoolRouter {
         inner.tunnels.insert(id_str, target);
     }
 
-    fn pick_pool_tunnel(&self) -> io::Result<Arc<dyn ProxyTunnelTarget>> {
+    fn pick_pool_tunnel(&self) -> io::Result<(String, Arc<dyn ProxyTunnelTarget>)> {
         let inner = self.inner.read();
         if inner.keys.is_empty() {
             return Err(io::Error::new(
@@ -3118,11 +3124,42 @@ impl PoolRouter {
         }
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "selected tunnel not found"))?;
 
-        inner
-            .tunnels
-            .get(selected_id)
-            .cloned()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "selected tunnel not found"))
+        let id = selected_id.clone();
+        let target =
+            inner.tunnels.get(selected_id).cloned().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "selected tunnel not found")
+            })?;
+        drop(inner);
+        Ok((id, target))
+    }
+}
+
+impl PoolRouter {
+    /// Enforce a resolved tunnel's per-tunnel override password at
+    /// selection time, matching the multi-tenant router (audit run-1).
+    fn verify_selected_password(
+        &self,
+        tunnel_id: &str,
+        credentials: Option<(&str, &str)>,
+    ) -> io::Result<()> {
+        if self.auth_mode != AuthMode::PerTunnel {
+            return Ok(());
+        }
+        let per_tunnel = self.per_tunnel_passwords.read().get(tunnel_id).cloned();
+        let expected = per_tunnel.clone().or_else(|| self.global_password.clone());
+        let ok = match (expected, credentials) {
+            (Some(expected), Some((_, pass))) => constant_time_eq_str(pass, &expected),
+            (Some(_), None) if per_tunnel.is_some() => false,
+            (None, Some(_)) | (_, None) => self.allow_anonymous,
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid proxy credentials for the selected tunnel",
+            ))
+        }
     }
 }
 
@@ -3146,44 +3183,65 @@ impl TunnelRouter for PoolRouter {
     fn select_tunnel<'a>(
         &'a self,
         selector: &'a TunnelSelector,
-        _credentials: Option<(&'a str, &'a str)>,
+        credentials: Option<(&'a str, &'a str)>,
     ) -> Pin<Box<dyn Future<Output = io::Result<Arc<dyn ProxyTunnelTarget>>> + Send + 'a>> {
-        // Test-only router: its targets carry no per-tunnel passwords,
-        // so selection cannot enforce any. `authenticate` is the only
-        // credential gate here, as before.
         Box::pin(async move {
+            let ensure = |id: &str,
+                          target: Arc<dyn ProxyTunnelTarget>|
+             -> io::Result<Arc<dyn ProxyTunnelTarget>> {
+                self.verify_selected_password(id, credentials)?;
+                Ok(target)
+            };
             match selector {
                 TunnelSelector::ById(id) => {
-                    let inner = self.inner.read();
-                    inner.tunnels.get(id).cloned().ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("tunnel '{id}' not found in pool"),
-                        )
-                    })
+                    let target = {
+                        let inner = self.inner.read();
+                        inner.tunnels.get(id).cloned().ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("tunnel '{id}' not found in pool"),
+                            )
+                        })?
+                    };
+                    ensure(id, target)
                 }
                 TunnelSelector::ByKeyword(keyword) => {
-                    let inner = self.inner.read();
-                    if inner.keys.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotConnected,
-                            "no tunnels registered in pool",
-                        ));
-                    }
-                    let candidates = preferred_pool_ids(&inner);
-                    let idx = match keyword {
-                        PoolKeyword::Random => (rand::random::<u32>() as usize) % candidates.len(),
-                        PoolKeyword::Auto | PoolKeyword::RoundRobin | PoolKeyword::LeastConn => {
-                            self.rr_counter.fetch_add(1, Ordering::Relaxed) % candidates.len()
+                    let (id, target) = {
+                        let inner = self.inner.read();
+                        if inner.keys.is_empty() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::NotConnected,
+                                "no tunnels registered in pool",
+                            ));
+                        }
+                        let candidates = preferred_pool_ids(&inner);
+                        let idx = match keyword {
+                            PoolKeyword::Random => {
+                                (rand::random::<u32>() as usize) % candidates.len()
+                            }
+                            PoolKeyword::Auto
+                            | PoolKeyword::RoundRobin
+                            | PoolKeyword::LeastConn => {
+                                self.rr_counter.fetch_add(1, Ordering::Relaxed) % candidates.len()
+                            }
+                        };
+                        let id = candidates.get(idx).map(|id| (*id).clone());
+                        let target = id
+                            .as_ref()
+                            .and_then(|id| inner.tunnels.get(id.as_str()))
+                            .cloned();
+                        drop(inner);
+                        match (id, target) {
+                            (Some(id), Some(target)) => (id, target),
+                            _ => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    "tunnel not found",
+                                ));
+                            }
                         }
                     };
-                    let target = candidates
-                        .get(idx)
-                        .and_then(|id| inner.tunnels.get(id.as_str()))
-                        .cloned();
-                    drop(inner);
-                    target
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "tunnel not found"))
+                    ensure(&id, target)
                 }
                 TunnelSelector::ByTag(tag) => {
                     // Match prefix or substring in registered tunnel IDs
@@ -3193,16 +3251,20 @@ impl TunnelRouter for PoolRouter {
                             .tunnels
                             .iter()
                             .find(|(id, _)| id.contains(tag))
-                            .map(|(_, target)| Arc::clone(target))
+                            .map(|(id, target)| (id.clone(), Arc::clone(target)))
                     };
-                    matched.ok_or_else(|| {
+                    let (id, target) = matched.ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::NotFound,
                             format!("no tunnel found matching tag '{tag}'"),
                         )
-                    })
+                    })?;
+                    ensure(&id, target)
                 }
-                TunnelSelector::DefaultPool => self.pick_pool_tunnel(),
+                TunnelSelector::DefaultPool => {
+                    let (id, target) = self.pick_pool_tunnel()?;
+                    ensure(&id, target)
+                }
             }
         })
     }

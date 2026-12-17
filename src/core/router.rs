@@ -842,6 +842,19 @@ fn resolve_selector(
 
 /// The authoritative per-tunnel credential check rejected `target_id`:
 /// charge the source IP's record for this tunnel only.
+/// Candidates still eligible for a selector after `failed` IDs were tried.
+fn candidates_excluding(
+    allowed: Option<&[String]>,
+    all_ids: &[String],
+    failed: &[String],
+) -> Vec<String> {
+    allowed
+        .map_or_else(|| all_ids.to_vec(), ToOwned::to_owned)
+        .into_iter()
+        .filter(|id| !failed.contains(id))
+        .collect()
+}
+
 fn note_selection_auth_failure(
     peer_ip: Option<IpAddr>,
     credentials: Option<(&str, &str)>,
@@ -905,6 +918,10 @@ impl TunnelRouter for MultiTenantRouter {
         self.select_tunnel_for_peer(selector, credentials, None)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "selection loop carries failover, per-tunnel password accounting, trial-slot release and warm-list seeding for every selector type"
+    )]
     fn select_tunnel_for_peer<'a>(
         &'a self,
         selector: &'a TunnelSelector,
@@ -924,16 +941,14 @@ impl TunnelRouter for MultiTenantRouter {
             let mut failed_ids: Vec<String> = Vec::new();
 
             for attempt in 0..max_attempts {
-                let candidate_override: Option<Vec<String>> = if failed_ids.is_empty() {
+                let candidate_override = if failed_ids.is_empty() {
                     None
                 } else {
-                    let base: Vec<String> = allowed_guard
-                        .as_deref()
-                        .map_or_else(|| self.registry.all_ids(), ToOwned::to_owned);
-                    let remaining: Vec<String> = base
-                        .into_iter()
-                        .filter(|id| !failed_ids.contains(id))
-                        .collect();
+                    let remaining = candidates_excluding(
+                        allowed_guard.as_deref(),
+                        &self.registry.all_ids(),
+                        &failed_ids,
+                    );
                     if remaining.is_empty() {
                         break;
                     }
@@ -982,10 +997,24 @@ impl TunnelRouter for MultiTenantRouter {
                     {
                         entry.health.release_trial_slot();
                     }
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "invalid proxy credentials for the selected tunnel",
-                    ));
+                    let denied = || {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "invalid proxy credentials for the selected tunnel",
+                        )
+                    };
+                    if matches!(selector, TunnelSelector::ById(_)) {
+                        return Err(denied());
+                    }
+                    // A pool/tag/keyword selector may draw a tunnel this client
+                    // cannot open (e.g. a warm-list entry another client seeded):
+                    // try the next matching tunnel; the guess is still charged.
+                    failed_ids.push(target_id);
+                    last_err = Some(denied());
+                    if attempt + 1 < max_attempts {
+                        continue;
+                    }
+                    return Err(last_err.take().unwrap_or_else(denied));
                 }
 
                 note_selection_auth_success(peer_ip, credentials, &target_id);

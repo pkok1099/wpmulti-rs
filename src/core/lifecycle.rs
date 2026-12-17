@@ -196,7 +196,10 @@ impl GuardedTunnelTarget {
                 .await
             {
                 Ok(ips) => {
-                    tunnel.stats.record_handshake(now_unix_secs());
+                    // Do not record a handshake here: the in-tunnel resolver
+                    // can answer from its cache without any packet crossing
+                    // the tunnel. Real data-path connects and active probes
+                    // are the handshake evidence.
                     // Deliberately NOT marking the trial resolved here:
                     // a successful DNS resolve proves nothing about the
                     // tunnel carrying traffic yet. The verdict comes
@@ -1190,11 +1193,13 @@ impl LifecycleController {
                         && e.stats.active_conns.load(Ordering::SeqCst) == 0
                 })
                 .map(|e| {
-                    (
-                        e.lifecycle_mode == LifecycleMode::Eager,
-                        e.stats.last_active_at.load(Ordering::Relaxed),
-                        e.id.clone(),
-                    )
+                    let mut last = e.stats.last_active_at.load(Ordering::Relaxed);
+                    if let Some(endpoint) = self.tun_endpoint()
+                        && let Some(vpn_last) = endpoint.tunnel_last_active(&e.id)
+                    {
+                        last = last.max(vpn_last);
+                    }
+                    (e.lifecycle_mode == LifecycleMode::Eager, last, e.id.clone())
                 })
                 .collect();
 
@@ -1825,8 +1830,13 @@ impl LifecycleController {
     /// Seconds since the tunnel last carried traffic. A tunnel that never
     /// recorded activity is stamped with `now` and treated as fresh, so
     /// the caller never tears down a just-booted tunnel for a zero stamp.
-    fn idle_seconds(entry: &TunnelEntry, now: u64) -> u64 {
-        let last_active = entry.stats.last_active_at.load(Ordering::Relaxed);
+    fn idle_seconds(&self, entry: &TunnelEntry, now: u64) -> u64 {
+        let mut last_active = entry.stats.last_active_at.load(Ordering::Relaxed);
+        if let Some(endpoint) = self.tun_endpoint()
+            && let Some(vpn_last) = endpoint.tunnel_last_active(&entry.id)
+        {
+            last_active = last_active.max(vpn_last);
+        }
         if last_active > 0 {
             now.saturating_sub(last_active)
         } else {
@@ -1860,7 +1870,7 @@ impl LifecycleController {
         if entry.stats.active_conns.load(Ordering::SeqCst) > 0 {
             return;
         }
-        let idle_secs = Self::idle_seconds(entry, now);
+        let idle_secs = self.idle_seconds(entry, now);
         let close_after = self.close_after_secs();
         if idle_secs >= close_after {
             tracing::info!(
@@ -1917,7 +1927,7 @@ impl LifecycleController {
                     }
                     continue;
                 }
-                let idle_secs = Self::idle_seconds(&entry, now);
+                let idle_secs = self.idle_seconds(&entry, now);
 
                 let idle_timeout_secs = self.idle_timeout().as_secs();
                 if idle_secs >= idle_timeout_secs {

@@ -457,7 +457,7 @@ async fn test_adv_ipv6_userspace_routing_and_boundaries() {
 #[tokio::test]
 async fn test_adv_raw_malformed_socks5_packets() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use wpmulti::proxy::handle_socks5;
+    use wpmulti::proxy::handle_socks5_with_addrs;
 
     let reg = Arc::new(TunnelRegistry::new());
     let conf = make_test_conf("s5-malform-tun", "127.0.0.1:51820");
@@ -490,7 +490,8 @@ async fn test_adv_raw_malformed_socks5_packets() {
     {
         let (client, server) = tokio::io::duplex(1024);
         let r = Arc::clone(&router);
-        let srv_task = tokio::spawn(async move { handle_socks5(server, r).await });
+        let srv_task =
+            tokio::spawn(async move { handle_socks5_with_addrs(server, r, None, None).await });
 
         let mut cl = client;
         cl.write_all(&[0x04, 0x01, 0x00]).await.unwrap();
@@ -506,7 +507,8 @@ async fn test_adv_raw_malformed_socks5_packets() {
     {
         let (client, server) = tokio::io::duplex(1024);
         let r = Arc::clone(&router);
-        let srv_task = tokio::spawn(async move { handle_socks5(server, r).await });
+        let srv_task =
+            tokio::spawn(async move { handle_socks5_with_addrs(server, r, None, None).await });
 
         let mut cl = client;
         cl.write_all(&[0x05, 0x00]).await.unwrap();
@@ -518,7 +520,8 @@ async fn test_adv_raw_malformed_socks5_packets() {
     {
         let (client, server) = tokio::io::duplex(1024);
         let r = Arc::clone(&router);
-        let srv_task = tokio::spawn(async move { handle_socks5(server, r).await });
+        let srv_task =
+            tokio::spawn(async move { handle_socks5_with_addrs(server, r, None, None).await });
 
         let mut cl = client;
         cl.write_all(&[0x05, 0x01, 0x01]).await.unwrap();
@@ -533,7 +536,8 @@ async fn test_adv_raw_malformed_socks5_packets() {
     {
         let (client, server) = tokio::io::duplex(1024);
         let r = Arc::clone(&router);
-        let srv_task = tokio::spawn(async move { handle_socks5(server, r).await });
+        let srv_task =
+            tokio::spawn(async move { handle_socks5_with_addrs(server, r, None, None).await });
 
         let mut cl = client;
         // Greeting: SOCKS5, 1 method: 0x02 (User/Pass)
@@ -558,12 +562,12 @@ async fn test_adv_raw_malformed_socks5_packets() {
 }
 
 // =============================================================================
-// Adversarial Test 7: Raw Malformed HTTP Requests against handle_http
+// Adversarial Test 7: Raw Malformed HTTP Requests against handle_http_with_peer
 // =============================================================================
 #[tokio::test]
 async fn test_adv_raw_malformed_http_requests() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use wpmulti::proxy::handle_http;
+    use wpmulti::proxy::handle_http_with_peer;
 
     let reg = Arc::new(TunnelRegistry::new());
     let conf = make_test_conf("http-malform-tun", "127.0.0.1:51820");
@@ -596,7 +600,7 @@ async fn test_adv_raw_malformed_http_requests() {
     {
         let (client, server) = tokio::io::duplex(2048);
         let r = Arc::clone(&router);
-        let srv_task = tokio::spawn(async move { handle_http(server, r).await });
+        let srv_task = tokio::spawn(async move { handle_http_with_peer(server, r, None).await });
 
         let mut cl = client;
         cl.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
@@ -615,7 +619,7 @@ async fn test_adv_raw_malformed_http_requests() {
     {
         let (client, server) = tokio::io::duplex(2048);
         let r = Arc::clone(&router);
-        let srv_task = tokio::spawn(async move { handle_http(server, r).await });
+        let srv_task = tokio::spawn(async move { handle_http_with_peer(server, r, None).await });
 
         let mut cl = client;
         cl.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic ???bad_base64???\r\n\r\n").await.unwrap();
@@ -631,7 +635,7 @@ async fn test_adv_raw_malformed_http_requests() {
     {
         let (client, server) = tokio::io::duplex(2048);
         let r = Arc::clone(&router);
-        let srv_task = tokio::spawn(async move { handle_http(server, r).await });
+        let srv_task = tokio::spawn(async move { handle_http_with_peer(server, r, None).await });
 
         // Base64 of "http-malform-tun:httppass"
         let auth_val = base64::Engine::encode(
@@ -658,7 +662,7 @@ async fn test_adv_raw_malformed_http_requests() {
     {
         let (client, server) = tokio::io::duplex(2048);
         let r = Arc::clone(&router);
-        let srv_task = tokio::spawn(async move { handle_http(server, r).await });
+        let srv_task = tokio::spawn(async move { handle_http_with_peer(server, r, None).await });
 
         let auth_val = base64::Engine::encode(
             &base64::engine::general_purpose::STANDARD,

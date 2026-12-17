@@ -32,6 +32,10 @@ const FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// generous enough for large legitimate downloads/uploads, but a
 /// never-ending stream can no longer hold a listener permit forever.
 const MAX_FORWARD_BODY_BYTES: u64 = 1 << 30;
+/// Absolute wall-clock cap for one forward-proxy session. Per-step idle
+/// timeouts do not bound a peer that trickles one byte just before each
+/// deadline; this caps how long the session can hold listener permits.
+const MAX_FORWARD_SESSION_DURATION: Duration = Duration::from_secs(3600);
 
 /// Wrap one forward-path write in the idle bound: a peer that stops
 /// reading makes `write_all` stall, and the read-side idle bounds do not
@@ -371,7 +375,8 @@ pub async fn read_http_request_headers<R: AsyncRead + Unpin>(
 ///
 /// Handles `CONNECT` tunneling (RFC 9110 Section 9.3.6), Basic Authentication challenges (RFC 7617),
 /// and forward proxy requests for absolute URIs.
-pub async fn handle_http<S>(stream: S, router: Arc<dyn TunnelRouter>) -> io::Result<()>
+#[cfg(test)]
+pub(crate) async fn handle_http<S>(stream: S, router: Arc<dyn TunnelRouter>) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -602,6 +607,7 @@ async fn handle_http_connect<S: AsyncRead + AsyncWrite + Unpin>(
             "HTTP",
             leftover,
         )
+        .with_peer_ip(client.peer_ip)
     });
     let outcome = crate::proxy::copy_bidirectional_with_zero_response_retry(
         &mut stream,
@@ -779,23 +785,38 @@ async fn read_crlf_line<R: tokio::io::AsyncBufRead + Unpin>(
 ) -> io::Result<Vec<u8>> {
     let mut line = Vec::new();
     loop {
-        let n = reader.read_until(b'\n', &mut line).await?;
-        if n == 0 {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "unexpected EOF in chunked body",
             ));
         }
-        if line.len() > max_len {
+        let (chunk_len, done) = available
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or((available.len(), false), |index| (index + 1, true));
+        // Enforce the line cap as bytes are consumed, before extending the
+        // buffer: a sender that never emits a newline cannot grow it
+        // without bound.
+        if line.len().saturating_add(chunk_len) > max_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "chunked header or trailer line too long",
             ));
         }
-        if line.ends_with(b"\r\n") {
-            return Ok(line);
-        }
-        if line.ends_with(b"\n") {
+        let Some(slice) = available.get(..chunk_len) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunked line slice out of range",
+            ));
+        };
+        line.extend_from_slice(slice);
+        reader.consume(chunk_len);
+        if done {
+            if line.ends_with(b"\r\n") {
+                return Ok(line);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "bare LF in chunked body",
@@ -840,11 +861,28 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let chunk_size = u64::from_str_radix(size_hex, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
 
+        // Count framing (size line incl. extensions) against the same
+        // aggregate limit as the payload so endless tiny chunks or huge
+        // extensions cannot bypass it.
+        total = total.saturating_add(size_line.len() as u64);
+        if total > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "forward chunked body size limit exceeded",
+            ));
+        }
         write_all_idle(writer, &size_line, FORWARD_IDLE_TIMEOUT).await?;
 
         if chunk_size == 0 {
             loop {
                 let trailer = read_crlf_line_timeout(&mut buf_reader, 8192).await?;
+                total = total.saturating_add(trailer.len() as u64);
+                if total > limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "forward chunked body size limit exceeded",
+                    ));
+                }
                 write_all_idle(writer, &trailer, FORWARD_IDLE_TIMEOUT).await?;
                 if trailer == b"\r\n" {
                     break;
@@ -890,6 +928,13 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "missing CRLF after chunk payload",
+            ));
+        }
+        total = total.saturating_add(2);
+        if total > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "forward chunked body size limit exceeded",
             ));
         }
         write_all_idle(writer, &crlf, FORWARD_IDLE_TIMEOUT).await?;
@@ -1446,6 +1491,10 @@ fn classify_forward_join(
 }
 
 /// Executes RFC 9110 Forward Proxy request forwarding for absolute URIs.
+#[allow(
+    clippy::too_many_lines,
+    reason = "HTTP forward handler keeps request/response join, deadline, error classification and logging together"
+)]
 async fn handle_http_forward<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     router: Arc<dyn TunnelRouter>,
@@ -1553,10 +1602,19 @@ async fn handle_http_forward<S: AsyncRead + AsyncWrite + Unpin>(
     // A success here means a response head was read and the request head
     // was written, so at least one byte flowed each way; exact counts are
     // not tracked on the forward path, so the session-end log gets that
-    // lower bound. A stalled read or write surfaces as an ordinary
-    // `TimedOut` error from the copies instead of a wall-clock cap that
-    // would truncate a slow but active transfer.
-    let (session_result, kind) = classify_forward_join(tokio::try_join!(req_fut, resp_fut));
+    // lower bound. Per-step idle timeouts plus this absolute session cap
+    // stop a trickling peer from holding listener permits forever.
+    let joined = tokio::time::timeout(MAX_FORWARD_SESSION_DURATION, async {
+        tokio::try_join!(req_fut, resp_fut)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "forward session duration limit exceeded",
+        ))
+    });
+    let (session_result, kind) = classify_forward_join(joined);
     log_forward_session_end(
         selector,
         &target,

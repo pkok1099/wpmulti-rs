@@ -372,7 +372,9 @@ impl TunnelManager {
         };
         !entry.is_disabled()
             && matches!(*entry.state.read(), TunnelState::Active)
-            && entry.health.is_routable()
+            // Read-only check: a VPN/TUN usability probe must not claim a
+            // HalfOpen trial slot it will never resolve.
+            && entry.health.can_route()
     }
 
     /// Leave VPN mode: disable it and drop the TUN endpoint reference.

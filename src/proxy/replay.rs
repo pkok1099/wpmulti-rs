@@ -1172,6 +1172,8 @@ pub(crate) struct ReplayDialCtx {
     /// When the session started: the anchor for the dial-stage
     /// millisecond offsets on the outcome record.
     pub(crate) session_started_at: Instant,
+    /// Client source IP for selection-time failed-auth accounting.
+    pub(crate) peer_ip: Option<std::net::IpAddr>,
 }
 
 /// The replay phase, for the epoch loop's timer guard: the timer
@@ -1513,6 +1515,7 @@ pub(crate) async fn dial_secondary_leg(
         &ctx.target,
         credentials,
         exclude_tunnel.as_deref(),
+        ctx.peer_ip,
         &mut stages,
     )
     .await;

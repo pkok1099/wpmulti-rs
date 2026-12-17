@@ -27,8 +27,8 @@ use replay::{
 };
 
 pub use http::{
-    extract_basic_auth, handle_http, handle_http_with_peer, parse_authority,
-    read_http_request_headers, read_http_request_headers_buffered,
+    extract_basic_auth, handle_http_with_peer, parse_authority, read_http_request_headers,
+    read_http_request_headers_buffered,
 };
 pub use router::{
     AsyncReadWrite, DirectTunnelTarget, DynStream, PoolKeyword, PoolRouter, ProxyAuthError,
@@ -41,8 +41,7 @@ pub use socks5::{
     REP_CMD_NOT_SUPPORTED, REP_CONN_NOT_ALLOWED, REP_CONN_REFUSED, REP_GENERAL_FAILURE,
     REP_HOST_UNREACHABLE, REP_NETWORK_UNREACHABLE, REP_SUCCESS, REP_TTL_EXPIRED, RFC1929_VERSION,
     SOCKS5_VERSION, build_socks5_udp_packet, encode_target_addr, encode_target_addr_slice,
-    handle_socks5, handle_socks5_with_addrs, parse_socks5_udp_packet, send_socks5_reply,
-    write_socks5_udp_header,
+    handle_socks5_with_addrs, parse_socks5_udp_packet, send_socks5_reply, write_socks5_udp_header,
 };
 
 const MAX_PROXY_CONCURRENT_CONNS: usize = 4096;
@@ -302,6 +301,9 @@ pub(crate) struct ZeroResponseRetry<'a> {
     /// (HTTP CONNECT pipelined leftovers). Seeded into the replay
     /// prefix so a retry replays the whole client-sent prefix.
     seed_prefix: Vec<u8>,
+    /// Client source IP, propagated to secondary/replay selections so a
+    /// per-tunnel password rejection there is charged to the limiter.
+    peer_ip: Option<std::net::IpAddr>,
 }
 
 impl<'a> ZeroResponseRetry<'a> {
@@ -320,7 +322,14 @@ impl<'a> ZeroResponseRetry<'a> {
             credentials,
             protocol,
             seed_prefix,
+            peer_ip: None,
         }
+    }
+
+    /// Attach the client source IP for selection-time password accounting.
+    pub(crate) const fn with_peer_ip(mut self, peer_ip: Option<std::net::IpAddr>) -> Self {
+        self.peer_ip = peer_ip;
+        self
     }
 }
 
@@ -1305,6 +1314,7 @@ impl RetryCopy {
             ctx.target,
             ctx.credentials,
             tunnel_id.as_deref(),
+            ctx.peer_ip,
             &mut router::DialStages::default(),
         )
         .await
@@ -1387,6 +1397,7 @@ fn owned_replay_dial_ctx(
         protocol: retry.protocol,
         request_id,
         session_started_at,
+        peer_ip: retry.peer_ip,
     })
 }
 

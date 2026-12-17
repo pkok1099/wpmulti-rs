@@ -137,6 +137,17 @@ pub struct TunByteCounts {
     pub rx_bytes: AtomicU64,
     /// Bytes sent into the tunnel (read from the TUN fd).
     pub tx_bytes: AtomicU64,
+    /// Unix seconds of the last packet crossing this tunnel (either
+    /// direction); used by idle suspend/eviction so VPN traffic keeps a
+    /// tunnel alive just like proxy connections do.
+    pub last_active_at: AtomicU64,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Point-in-time snapshot of [`TunCounters`], plus dispatcher state.
@@ -200,8 +211,9 @@ const DNS_PORT: u16 = 53;
 /// intercepted query spawns one task that can live up to the 10 s DoH
 /// budget, so without a bound a burst of local queries spawns
 /// unbounded tasks (audit run-1, `tun-doh-answer-unbounded-spawn`).
-/// Past the bound the dispatcher routes the query through the tunnel
-/// as plain DNS instead of spawning, so no lookup is black-holed.
+/// Past the bound, when a DoH resolver is installed the query is dropped
+/// (fail closed) so DoH-protected names never leak as plaintext DNS; with
+/// no resolver installed the dispatcher routes it normally.
 const MAX_CONCURRENT_DNS_ANSWERS: usize = 32;
 
 /// Most finished DNS answer tasks the dispatcher reaps per read-loop
@@ -394,6 +406,22 @@ impl FlowTable {
             reverse: HashMap::new(),
             idle_timeout,
         }
+    }
+
+    /// Drop every flow pinned to `tunnel_id` (and its reverse-NAT index
+    /// entries), so a suspended/detached/reconfigured tunnel cannot keep
+    /// carrying an old flow with stale route/NAT state.
+    pub fn remove_tunnel(&mut self, tunnel_id: &str) {
+        self.entries
+            .retain(|_, entry| entry.route.tunnel_id != tunnel_id);
+        self.reverse
+            .retain(|_, original| self.entries.contains_key(original));
+    }
+
+    /// Drop every pinned flow (endpoint shutdown/reattach).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.reverse.clear();
     }
 
     /// Look a flow up, refreshing its idle timer. An expired entry is
@@ -609,7 +637,9 @@ struct LearnedAddr {
 #[derive(Default)]
 struct DnsSnoop {
     pending: HashMap<(IpAddr, u16, u16), PendingQuery>,
-    learned: HashMap<IpAddr, LearnedAddr>,
+    /// Keyed by (address, domain) so two domains resolving to the same IP do
+    /// not overwrite each other's routing attribution.
+    learned: HashMap<(IpAddr, String), LearnedAddr>,
     rules: Vec<(String, String)>,
 }
 
@@ -700,34 +730,37 @@ impl DnsSnoop {
             // Every answer was a forbidden destination: learn
             // nothing, cache nothing.
         }
+        self.learn_addresses(&pending.domain, &ips, ttl, tunnel_id);
+    }
+
+    /// Learn `(domain -> addresses)` routing attribution from an answer.
+    /// Never learns forbidden destinations; the map is capped and evicts
+    /// the earliest-expiring entry when full.
+    fn learn_addresses(&mut self, domain: &str, ips: &[IpAddr], ttl: u32, via_tunnel: &str) {
         let expires = Instant::now() + Duration::from_secs(u64::from(ttl.clamp(60, 3600)));
         if self.learned.len() >= MAX_SNOOP_LEARNED {
             let now = Instant::now();
             self.learned.retain(|_, entry| entry.expires > now);
         }
-        // Never learn a destination the proxy itself must refuse: a
-        // poisoned answer pointing at loopback/private space must not
-        // become a routing pin. At most `MAX_SNOOP_IPS_PER_ANSWER`
-        // addresses are learned from one response, and the map never
-        // grows past its cap: when full, the earliest-expiring entry
-        // is evicted first.
         for ip in ips
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|ip| !crate::proxy::router::is_forbidden_destination_ip(*ip))
             .take(MAX_SNOOP_IPS_PER_ANSWER)
         {
             if self.learned.len() >= MAX_SNOOP_LEARNED
-                && let Some((&oldest, _)) =
+                && let Some((oldest, _)) =
                     self.learned.iter().min_by_key(|(_, entry)| entry.expires)
             {
+                let oldest = oldest.clone();
                 self.learned.remove(&oldest);
             }
             self.learned.insert(
-                ip,
+                (ip, domain.to_string()),
                 LearnedAddr {
-                    domain: pending.domain.clone(),
+                    domain: domain.to_string(),
                     expires,
-                    via_tunnel: tunnel_id.to_string(),
+                    via_tunnel: via_tunnel.to_string(),
                 },
             );
         }
@@ -737,25 +770,40 @@ impl DnsSnoop {
     /// learned from a DNS answer whose domain the rule covers.
     /// Suffix match: `example.com` also covers `video.example.com`.
     fn rule_tunnel_for(&mut self, dst: IpAddr) -> Option<String> {
-        let entry = self.learned.get(&dst)?.clone();
-        if entry.expires <= Instant::now() {
-            self.learned.remove(&dst);
-            return None;
+        let now = Instant::now();
+        self.learned
+            .retain(|(ip, _), entry| *ip != dst || entry.expires > now);
+        // Multiple domains can resolve to one IP. Apply the operator's most
+        // specific matching domain rule across all live attributions for
+        // that IP; out-of-rule domains do not erase a rule-matching one.
+        let mut best: Option<(usize, String, String, String)> = None;
+        for ((ip, _), entry) in &self.learned {
+            if *ip != dst {
+                continue;
+            }
+            let Some((suffix, tunnel)) = self.rules.iter().find(|(suffix, _)| {
+                entry.domain == *suffix || entry.domain.ends_with(&format!(".{suffix}"))
+            }) else {
+                continue;
+            };
+            let score = suffix.len();
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, ..)| *best_score < score)
+            {
+                best = Some((
+                    score,
+                    tunnel.clone(),
+                    entry.domain.clone(),
+                    entry.via_tunnel.clone(),
+                ));
+            }
         }
-        let rule = self.rules.iter().find(|(suffix, _)| {
-            entry.domain == *suffix || entry.domain.ends_with(&format!(".{suffix}"))
-        })?;
-        // Attribution is observable: the answer that taught this
-        // mapping arrived via `entry.via_tunnel`, which may differ
-        // from the rule's tunnel — the pin is the operator's rule,
-        // the attribution records where the evidence came from.
+        let (_, tunnel, domain, via_tunnel) = best?;
         tracing::debug!(
-            "DnsSnoop: pinning {dst} (learned for {} via tunnel {}) to rule tunnel {}",
-            entry.domain,
-            entry.via_tunnel,
-            rule.1
+            "DnsSnoop: pinning {dst} (learned for {domain} via tunnel {via_tunnel}) to rule tunnel {tunnel}"
         );
-        Some(rule.1.clone())
+        Some(tunnel)
     }
 
     /// Route `suffix` (and its subdomains) to `tunnel_id`. Replaces
@@ -940,6 +988,10 @@ pub struct TunEndpoint {
     /// Addresses served by a userspace stack (DoH's outbound TCP)
     /// instead of the TUN fd. Shared with every [`TunIpSend`].
     local_sinks: LocalSinks,
+    /// Single reusable outbound TCP stack for DoH, shared across DoH
+    /// client reinstalls on this endpoint. Weak so the stack tears down
+    /// once the last DoH client/query releases it.
+    local_tcp_stack: Mutex<Option<std::sync::Weak<crate::netstack::local::LocalTcpStack>>>,
 }
 
 impl std::fmt::Debug for TunEndpoint {
@@ -1007,7 +1059,35 @@ impl TunEndpoint {
             dns_resolver: Mutex::new(None),
             front_dns_cache,
             local_sinks: Arc::new(Mutex::new(HashMap::new())),
+            local_tcp_stack: Mutex::new(None),
         }))
+    }
+
+    /// Return the endpoint's shared outbound TCP stack for DoH,
+    /// attaching one on first use. Reusing it means installing a new
+    /// DoH client while an old query is in flight does not collide with
+    /// the fixed local sink registration (`AlreadyExists`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the stack build/registration error when the stack cannot
+    /// be attached.
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the slot lock must be held across attach to serialize concurrent first attachers"
+    )]
+    pub fn local_tcp_stack(
+        self: &Arc<Self>,
+    ) -> io::Result<Arc<crate::netstack::local::LocalTcpStack>> {
+        let mut slot = self.local_tcp_stack.lock();
+        if let Some(existing) = slot.as_ref().and_then(std::sync::Weak::upgrade) {
+            return Ok(existing);
+        }
+        let stack = Arc::new(crate::netstack::local::LocalTcpStack::attach(Arc::clone(
+            self,
+        ))?);
+        *slot = Some(Arc::downgrade(&stack));
+        Ok(stack)
     }
 
     /// Configured TUN MTU, as passed by Android.
@@ -1134,7 +1214,9 @@ impl TunEndpoint {
         let front_key = front_dns_cache_key(&scope, &query.domain, query.qtype);
         if let Some(hit) = self.front_dns_cache.get_hit(&front_key) {
             let Ok(permit) = Arc::clone(&self.dns_answer_sem).try_acquire_owned() else {
-                return false;
+                // With DoH installed, failing open to plaintext DNS would
+                // leak the query; drop it instead (fail closed).
+                return resolver.is_some();
             };
             let endpoint = Arc::clone(self);
             let query_bytes = bytes.to_vec();
@@ -1154,7 +1236,9 @@ impl TunEndpoint {
             return false;
         };
         let Ok(permit) = Arc::clone(&self.dns_answer_sem).try_acquire_owned() else {
-            return false;
+            // DoH resolver installed: fail closed (drop) rather than
+            // forwarding the query as plaintext DNS.
+            return true;
         };
         let endpoint = Arc::clone(self);
         let query_bytes = bytes.to_vec();
@@ -1234,7 +1318,28 @@ impl TunEndpoint {
         let Some(payload) = udp_payload(query_bytes) else {
             return;
         };
-        let answers: Vec<(IpAddr, u32)> = ips.iter().map(|ip| (*ip, ttl)).collect();
+        // Local answers (front-cache hits, DoH) never pass through
+        // `DnsSnoop::note_response`, so learn their attribution here for
+        // operator domain routing rules.
+        if let Some(query) = parse_dns_query(payload) {
+            let ips_filtered: Vec<IpAddr> = ips
+                .iter()
+                .copied()
+                .filter(|ip| !crate::proxy::router::is_forbidden_destination_ip(*ip))
+                .collect();
+            if !ips_filtered.is_empty() {
+                self.dns_snoop
+                    .lock()
+                    .learn_addresses(&query.domain, &ips_filtered, ttl, "local");
+            }
+        }
+        // Defensive filtering: never synthesize a forbidden destination
+        // even if a resolver/cache path returned one.
+        let answers: Vec<(IpAddr, u32)> = ips
+            .iter()
+            .filter(|ip| !crate::proxy::router::is_forbidden_destination_ip(**ip))
+            .map(|ip| (*ip, ttl))
+            .collect();
         let Ok(message) = crate::netstack::dns::build_response(payload, &answers) else {
             return;
         };
@@ -1265,6 +1370,17 @@ impl TunEndpoint {
             .lock()
             .as_ref()
             .is_none_or(|checker| checker.is_usable(id))
+    }
+
+    /// Last unix second any packet crossed `id` through the VPN data
+    /// plane (either direction), if the tunnel has a counter entry.
+    pub fn tunnel_last_active(&self, id: &str) -> Option<u64> {
+        let ts = self
+            .bytes
+            .lock()
+            .get(id)
+            .map_or(0, |counts| counts.last_active_at.load(Ordering::Relaxed));
+        (ts > 0).then_some(ts)
     }
 
     /// Per-tunnel byte counts `(rx_bytes, tx_bytes)` for the VPN data
@@ -1374,6 +1490,7 @@ impl TunEndpoint {
     /// the route; the device keeps the same receiver throughout.
     pub fn suspend_tunnel(&self, id: &str) {
         self.tables.lock().routes.retain(|route| route.id != id);
+        self.flows.lock().remove_tunnel(id);
     }
 
     /// Resume a tunnel: re-add its route (no-op when the tunnel was
@@ -1394,6 +1511,9 @@ impl TunEndpoint {
             allowed_ips,
             interface_addrs,
         });
+        drop(tables);
+        // Fresh route/NAT must not be bypassed by a pinned old flow.
+        self.flows.lock().remove_tunnel(id);
     }
 
     /// Detach a tunnel for good: drop its route and its channel.
@@ -1403,6 +1523,8 @@ impl TunEndpoint {
         let mut tables = self.tables.lock();
         tables.routes.retain(|route| route.id != id);
         tables.channels.remove(id);
+        drop(tables);
+        self.flows.lock().remove_tunnel(id);
     }
 
     /// Stop the dispatcher and drop every route and channel. The TUN
@@ -1446,6 +1568,8 @@ impl TunEndpoint {
         let mut tables = self.tables.lock();
         tables.routes.clear();
         tables.channels.clear();
+        drop(tables);
+        self.flows.lock().clear();
         handle
     }
 
@@ -1505,6 +1629,9 @@ impl TunEndpoint {
                         counts
                             .tx_bytes
                             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        counts
+                            .last_active_at
+                            .store(unix_now_secs(), Ordering::Relaxed);
                     }
                 }
             }
@@ -2035,6 +2162,9 @@ impl IpSend for TunIpSend {
                 self.bytes
                     .rx_bytes
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                self.bytes
+                    .last_active_at
+                    .store(unix_now_secs(), Ordering::Relaxed);
                 Ok(())
             }
             Err(e) => {
@@ -2348,5 +2478,45 @@ mod tests {
             MAX_SNOOP_LEARNED,
             "fresh answers keep the map exactly at the cap"
         );
+    }
+    #[test]
+    fn test_dns_snoop_keeps_attribution_per_domain_for_shared_ip() {
+        let mut snoop = DnsSnoop::default();
+        let ip: IpAddr = "93.184.216.34".parse().unwrap();
+        snoop.learn_addresses("pinned.example", &[ip], 300, "tunnel-a");
+        // A second, different domain resolving to the same IP must not
+        // overwrite the first domain's attribution.
+        snoop.learn_addresses("other.example", &[ip], 300, "tunnel-b");
+        snoop
+            .rules
+            .push(("pinned.example".to_string(), "tunnel-pin".to_string()));
+        assert_eq!(
+            snoop.rule_tunnel_for(ip).as_deref(),
+            Some("tunnel-pin"),
+            "domain rule must still match after another domain learned the same IP"
+        );
+    }
+
+    #[test]
+    fn test_flow_table_remove_tunnel_clears_pins() {
+        let mut flows = FlowTable::default();
+        let key = FlowKey {
+            proto: PROTO_TCP,
+            src: "10.0.0.2".parse().unwrap(),
+            dst: "1.1.1.1".parse().unwrap(),
+            src_port: 40000,
+            dst_port: 443,
+        };
+        let route = |tunnel_id: &str| FlowRoute {
+            tunnel_id: tunnel_id.to_string(),
+            orig_src: "10.0.0.2".parse().unwrap(),
+            nat_src: "10.0.0.2".parse().unwrap(),
+        };
+        flows.insert(key, route("tunnel-a"));
+        flows.remove_tunnel("tunnel-a");
+        assert!(flows.lookup(&key).is_none());
+        flows.insert(key, route("tunnel-b"));
+        flows.remove_tunnel("tunnel-a");
+        assert!(flows.lookup(&key).is_some(), "unrelated tunnel pins stay");
     }
 }

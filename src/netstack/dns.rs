@@ -3,7 +3,7 @@
 //! Queries are strictly routed inside the WireGuard tunnel over virtual UDP to
 //! eliminate host DNS leaks.
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use tokio::sync::OnceCell;
 
 use crate::netstack::stack::VirtualNetworkStack;
 
@@ -363,6 +363,20 @@ pub(crate) fn udp_retransmit_wait_until(
     (now < deadline).then(|| deadline.min(now + UDP_RETRANSMIT_INTERVAL))
 }
 
+/// Removes this caller's inflight cell on completion or future drop
+/// (cancellation) so a cancelled leader cannot leak a map entry.
+struct InflightCleanup<'a> {
+    cache: &'a DnsLruCache,
+    key: &'a str,
+    cell: Arc<InflightCell>,
+}
+
+impl Drop for InflightCleanup<'_> {
+    fn drop(&mut self) {
+        self.cache.remove_inflight(self.key, &self.cell);
+    }
+}
+
 /// One in-flight singleflight cell: the shared result, the instant
 /// the first waiter created it, and whether a hedge query already
 /// started for it. The creation time lets a late waiter tell a fresh
@@ -399,7 +413,7 @@ pub struct DnsLruCache {
     /// its own slow in-tunnel query. The key carries the resolver's
     /// upstream scope (see [`InTunnelDnsResolver::cache_key`]), so the
     /// cell only coalesces lookups that would hit the same servers.
-    inflight: AsyncMutex<HashMap<String, Arc<InflightCell>>>,
+    inflight: Mutex<HashMap<String, Arc<InflightCell>>>,
 }
 
 impl DnsLruCache {
@@ -413,7 +427,7 @@ impl DnsLruCache {
             // the upstream on every request. Records with a longer TTL keep it.
             min_ttl: Duration::from_secs(60),
             max_ttl: Duration::from_hours(24), // Clamped max TTL (24h)
-            inflight: AsyncMutex::new(HashMap::new()),
+            inflight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -421,8 +435,8 @@ impl DnsLruCache {
     /// whether this caller created it: only the creator runs the
     /// leader query, while a waiter that finds an old cell may hedge
     /// instead (see [`InTunnelDnsResolver::resolve_singleflight`]).
-    async fn inflight_entry(&self, key: &str) -> (Arc<InflightCell>, bool) {
-        let mut inflight = self.inflight.lock().await;
+    fn inflight_entry(&self, key: &str) -> (Arc<InflightCell>, bool) {
+        let mut inflight = self.inflight.lock();
         match inflight.entry(key.to_string()) {
             Entry::Occupied(entry) => (Arc::clone(entry.get()), false),
             Entry::Vacant(entry) => (
@@ -434,8 +448,8 @@ impl DnsLruCache {
 
     /// Remove the singleflight cell for a key, but only if it is still the
     /// same cell (a newer lookup for the same key may have replaced it).
-    async fn remove_inflight(&self, key: &str, cell: &Arc<InflightCell>) {
-        let mut inflight = self.inflight.lock().await;
+    fn remove_inflight(&self, key: &str, cell: &Arc<InflightCell>) {
+        let mut inflight = self.inflight.lock();
         if let Some(existing) = inflight.get(key)
             && Arc::ptr_eq(existing, cell)
         {
@@ -550,6 +564,7 @@ impl DnsLruCache {
 
     pub fn clear(&self) {
         self.entries.write().clear();
+        self.inflight.lock().clear();
     }
 
     pub fn len(&self) -> usize {
@@ -925,7 +940,7 @@ impl InTunnelDnsResolver {
     /// the pool failover's attempt 2.
     async fn resolve_singleflight(&self, lookup: &DnsLookup<'_>) -> SharedDnsResult {
         let lookup = *lookup;
-        let (entry, created) = self.cache.inflight_entry(lookup.cache_key).await;
+        let (entry, created) = self.cache.inflight_entry(lookup.cache_key);
         if !created
             && entry.created_at.elapsed() > SINGLEFLIGHT_HEDGE_AGE
             && !entry.hedge_started.swap(true, Ordering::Relaxed)
@@ -933,7 +948,12 @@ impl InTunnelDnsResolver {
         {
             return Ok(Arc::new(ips));
         }
-        let shared = entry
+        let _cleanup = InflightCleanup {
+            cache: &self.cache,
+            key: lookup.cache_key,
+            cell: Arc::clone(&entry),
+        };
+        entry
             .cell
             .get_or_init(|| async {
                 match self.resolve_uncached(&lookup).await {
@@ -942,9 +962,7 @@ impl InTunnelDnsResolver {
                 }
             })
             .await
-            .clone();
-        self.cache.remove_inflight(lookup.cache_key, &entry).await;
-        shared
+            .clone()
     }
 
     /// Perform the actual upstream lookup (host or in-tunnel) and populate

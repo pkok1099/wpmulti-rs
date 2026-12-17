@@ -211,3 +211,73 @@ front-cache sharing — explicitly reversed by the operator earlier and kept;
 DoH plaintext fallback paths; chunked-body limits; UDP destination tracking
 cap; TUN/VPN lifecycle items; low-severity races). They remain tracked in the
 audit report.
+
+## 2026-12-18 — Security audit run-1 remediation, batch 2 (medium findings)
+
+Continuation of the run-1 fixes; addresses the remaining medium findings that
+can be fixed in-tree:
+
+- **#15**: tunnel `.conf` loading verifies file ownership (root or process UID)
+  before parsing; attacker-owned configs are refused.
+- **#17**: VPN data-plane traffic now stamps per-tunnel activity; idle
+  suspension and max-active eviction consider it, so active VPN flows are not
+  suspended as idle.
+- **#18/#19**: in-tunnel DNS success no longer records a fake WireGuard
+  handshake (a cache hit crosses no packet); handshake evidence comes from real
+  dials/probes only.
+- **#20**: `TunnelManager::is_tunnel_usable` uses the read-only health check
+  (`can_route`), so a TUN route usability probe cannot claim an unresolvable
+  HalfOpen trial slot.
+- **#21**: a non-ById selector that draws a password-incompatible tunnel now
+  fails over to the next matching candidate instead of failing the request;
+  each rejected guess is still charged to the failed-auth limiter (a warm-list
+  entry can no longer pin another client off the pool).
+- **#22/#23/#24**: DoH caches authenticated NXDOMAIN/NODATA as negative answers
+  (no plaintext fallback), filters forbidden destinations before caching or
+  answering, honors `Connection: close`, and treats clean EOF on response
+  headers as a dead connection (reconnect once) instead of a downgrade.
+- **#26/#63**: flow pins are dropped on tunnel suspend/resume/detach and on
+  endpoint shutdown, so stale route/NAT mappings cannot survive reload or TUN
+  reattach.
+- **#27/#28/#29**: snoop learned attribution is keyed by (IP, domain) so
+  another domain resolving to the same IP cannot overwrite a rule-matching
+  attribution; local DNS answers (front-cache hits, DoH) now learn
+  attribution too; the most specific matching operator rule applies.
+- **#30/#31/#32**: chunked line reading enforces its cap before growing the
+  buffer (fill_buf-based), chunk framing/extensions/trailers count against the
+  aggregate forward limit, and forward sessions have an absolute wall-clock
+  deadline (1 h) besides per-step idle timeouts.
+- **#34/#42**: peer-less `handle_http` / `handle_socks5` wrappers are now
+  `#[cfg(test)]` crate-private; public callers must use
+  `handle_http_with_peer` / `handle_socks5_with_addrs` with an explicit peer
+  IP (integration tests updated).
+- **#39**: `PoolRouter::select_tunnel` enforces per-tunnel override passwords
+  at selection time.
+- **#43**: per-session UDP destination and DNS TXID tracking is now bounded
+  (FIFO eviction at 256 entries each).
+- **#47/#51/#53**: one shared `LocalTcpStack` per `TunEndpoint` is reused across
+  DoH client reinstalls (no `AlreadyExists` plaintext downgrade); DoH answer
+  semaphore exhaustion now drops queries (fail closed) instead of forwarding
+  plaintext; `Engine::stop`/`rollback_attach` clear the DoH client so the TUN
+  fd is released.
+- **#49**: `ListenerSupervisor::start_shared_listener` and
+  `start_shared_listener_with_health` now take `&PerTunnelSettings` and derive
+  per-tunnel override passwords like the daemon path (breaking public helper
+  signature).
+- **#50**: DNS singleflight inflight cells are removed by a Drop guard on
+  completion or cancellation; `clear()` also clears inflight cells.
+- **#52**: peer IP is propagated into hedge (`LegRace`) and replay
+  (`connect_direct`/`ReplayDialCtx`) selection, so rejected per-tunnel
+  passwords there are charged to the failed-auth limiter.
+
+New tests: DoH request test updated for `(body, close)`; UDP ASSOCIATE
+saturation test now expects fail-closed; new tests for snoop multi-domain
+attribution, FlowTable tunnel purge, bounded UDP expected sets, PoolRouter
+override enforcement, etc. `src/lib.rs` tests pass.
+
+Remaining after batch 2: #16 shared front DNS cache across tunnels (deliberate
+operator reversal, unchanged), #35 one client can fill the process-wide helper
+connection budget (daemon listeners already have per-source caps), #40
+limiter is per-source-IP (rotating source addresses can still probe a shared
+password), #45 concurrent auth attempts can pass the check before failures are
+recorded, plus the low-severity items #54-#72 not all addressed.

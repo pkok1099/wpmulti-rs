@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use wpmulti::netstack::{DohClient, DohTcpConnector, LocalTcpStack};
+use wpmulti::netstack::{DohClient, DohTcpConnector};
 use wpmulti::proxy::router::{DynStream, ProxyTunnelTarget};
 use wpmulti::{
     CoreError, DnsPreference as CoreDnsPreference, DnsStrategy as CoreDnsStrategy,
@@ -553,15 +553,11 @@ impl DohTcpConnector for ManagerTcpConnector {
 /// the resolver, and reused for the client's lifetime.
 struct EndpointDohConnector {
     endpoint: Arc<TunEndpoint>,
-    stack: Arc<tokio::sync::Mutex<Option<Arc<LocalTcpStack>>>>,
 }
 
 impl EndpointDohConnector {
     fn new(endpoint: Arc<TunEndpoint>) -> Self {
-        Self {
-            endpoint,
-            stack: Arc::new(tokio::sync::Mutex::new(None)),
-        }
+        Self { endpoint }
     }
 }
 
@@ -571,18 +567,8 @@ impl DohTcpConnector for EndpointDohConnector {
         dst: SocketAddr,
     ) -> Pin<Box<dyn Future<Output = io::Result<DynStream>> + Send>> {
         let endpoint = Arc::clone(&self.endpoint);
-        let slot = Arc::clone(&self.stack);
         Box::pin(async move {
-            let stack = {
-                let mut guard = slot.lock().await;
-                if let Some(stack) = guard.as_ref() {
-                    Arc::clone(stack)
-                } else {
-                    let stack = Arc::new(LocalTcpStack::attach(endpoint)?);
-                    *guard = Some(Arc::clone(&stack));
-                    stack
-                }
-            };
+            let stack = endpoint.local_tcp_stack()?;
             stack.tcp_connect(dst).await
         })
     }
@@ -969,6 +955,11 @@ impl Engine {
         if let Some(endpoint) = self.tun_endpoint.lock().await.take() {
             endpoint.shutdown().await;
         }
+        // Release the DoH client (and its Arc<TunEndpoint>) so a stopped
+        // engine does not keep the TUN fd/endpoint alive.
+        if let Ok(mut slot) = self.doh_client.lock() {
+            *slot = None;
+        }
         self.manager.clear_vpn();
         self.started.store(false, Ordering::SeqCst);
         Ok(())
@@ -1116,6 +1107,9 @@ impl Engine {
         endpoint.shutdown().await;
         self.manager.clear_vpn();
         let _ = self.tun_endpoint.lock().await.take();
+        if let Ok(mut slot) = self.doh_client.lock() {
+            *slot = None;
+        }
     }
 }
 

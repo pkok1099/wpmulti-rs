@@ -7377,6 +7377,7 @@ async fn test_replay_dial_records_stage_timestamps() {
         protocol: "SOCKS5",
         request_id: next_replay_request_id(),
         session_started_at: std::time::Instant::now(),
+        peer_ip: None,
     });
     let outcome = dial_secondary_leg(
         ctx,
@@ -7478,6 +7479,7 @@ async fn test_replay_dial_aborted_records_cancelled_other() {
         protocol: "SOCKS5",
         request_id: next_replay_request_id(),
         session_started_at: std::time::Instant::now(),
+        peer_ip: None,
     });
     let handle = tokio::spawn(dial_secondary_leg(
         ctx,
@@ -7938,4 +7940,47 @@ async fn set_client_nodelay_enables_tcp_nodelay() {
     let (stream, peer) = listener.accept().await.unwrap();
     crate::proxy::set_client_nodelay(&stream, peer);
     assert!(stream.nodelay().unwrap());
+}
+
+#[test]
+fn test_expected_udp_replies_bounds_tracking() {
+    use crate::proxy::socks5::ExpectedUdpReplies;
+
+    let mut expected = ExpectedUdpReplies::default();
+    let first: SocketAddr = "198.51.100.1:9000".parse().unwrap();
+    expected.note_sent(first, b"payload");
+    let mut last = first;
+    for i in 0..300u16 {
+        let addr: SocketAddr = format!("198.51.100.2:{}", 10000 + i).parse().unwrap();
+        expected.note_sent(addr, b"payload");
+        last = addr;
+    }
+    assert!(
+        !expected.is_expected(first, b"payload"),
+        "oldest destination evicted"
+    );
+    assert!(
+        expected.is_expected(last, b"payload"),
+        "newest destination still expected"
+    );
+
+    // DNS TXID tracking is bounded too.
+    let server: SocketAddr = "198.51.100.3:53".parse().unwrap();
+    let mut expected = ExpectedUdpReplies::default();
+    let tx0 = 0x1000u16;
+    expected.note_sent(server, &tx0.to_be_bytes());
+    let mut tx_last = tx0;
+    for i in 1..300u16 {
+        let tx = 0x1000 + i;
+        expected.note_sent(server, &tx.to_be_bytes());
+        tx_last = tx;
+    }
+    assert!(
+        !expected.is_expected(server, &tx0.to_be_bytes()),
+        "oldest DNS TXID evicted"
+    );
+    assert!(
+        expected.is_expected(server, &tx_last.to_be_bytes()),
+        "newest DNS TXID still expected"
+    );
 }

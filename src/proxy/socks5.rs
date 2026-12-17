@@ -3,7 +3,7 @@
 //! Implements RFC 1928 greeting handshake, RFC 1929 username/password authentication,
 //! TCP stream tunneling via `CMD_CONNECT`, and UDP datagram relaying via `CMD_UDP_ASSOCIATE`.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
@@ -226,7 +226,8 @@ pub fn build_socks5_udp_packet(target: &TargetAddr, payload: &[u8]) -> Vec<u8> {
 ///
 /// Accepts an incoming client stream, executes the greeting and authentication handshake,
 /// processes commands (`CONNECT` or `UDP ASSOCIATE`), and routes traffic to the virtual tunnel.
-pub async fn handle_socks5<S>(stream: S, router: Arc<dyn TunnelRouter>) -> io::Result<()>
+#[cfg(test)]
+pub(crate) async fn handle_socks5<S>(stream: S, router: Arc<dyn TunnelRouter>) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -653,6 +654,7 @@ async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin>(
             "SOCKS5",
             Vec::new(),
         )
+        .with_peer_ip(peer_ip)
     });
     let outcome = crate::proxy::copy_bidirectional_with_zero_response_retry(
         &mut stream,
@@ -802,12 +804,63 @@ const DNS_PORT: u16 = 53;
 /// the entry. A spoof is therefore still possible from a destination
 /// the client already contacted, but no longer from an arbitrary
 /// sender.
+/// Cap on per-session outstanding destinations / DNS TXIDs. One client can
+/// otherwise grow these sets without bound by sending to unique destinations.
+const MAX_UDP_EXPECTED_ADDRS: usize = 256;
+const MAX_UDP_EXPECTED_DNS_TXIDS: usize = 256;
+
 #[derive(Debug, Default)]
+struct BoundedSet<T: std::hash::Hash + Eq + Clone> {
+    set: HashSet<T>,
+    order: VecDeque<T>,
+    cap: usize,
+}
+
+impl<T: std::hash::Hash + Eq + Clone> BoundedSet<T> {
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn insert(&mut self, value: T) {
+        if !self.set.insert(value.clone()) {
+            return;
+        }
+        while self.order.len() >= self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        self.order.push_back(value);
+    }
+
+    fn contains(&self, value: &T) -> bool {
+        self.set.contains(value)
+    }
+
+    fn remove(&mut self, value: &T) -> bool {
+        self.set.remove(value)
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct ExpectedUdpReplies {
-    /// Destinations the client sent datagrams to (any port).
-    addrs: HashSet<SocketAddr>,
-    /// (server, DNS TXID) pairs for datagrams sent to port 53.
-    dns_txids: HashSet<(SocketAddr, u16)>,
+    /// Destinations the client sent datagrams to (any port), bounded.
+    addrs: BoundedSet<SocketAddr>,
+    /// (server, DNS TXID) pairs for datagrams sent to port 53, bounded.
+    dns_txids: BoundedSet<(SocketAddr, u16)>,
+}
+
+impl Default for ExpectedUdpReplies {
+    fn default() -> Self {
+        Self {
+            addrs: BoundedSet::with_cap(MAX_UDP_EXPECTED_ADDRS),
+            dns_txids: BoundedSet::with_cap(MAX_UDP_EXPECTED_DNS_TXIDS),
+        }
+    }
 }
 
 impl ExpectedUdpReplies {

@@ -94,6 +94,18 @@ struct DedicatedStartup<'a> {
     bind_address: IpAddr,
 }
 
+/// Derive shared-listener per-tunnel passwords from the configured
+/// `per_tunnel.overrides` map (one place so every start path uses the same
+/// precedence).
+pub(crate) fn per_tunnel_passwords_from_overrides(
+    overrides: &HashMap<String, crate::config::TunnelPortOverride>,
+) -> HashMap<String, String> {
+    overrides
+        .iter()
+        .filter_map(|(id, ovr)| ovr.password.as_ref().map(|p| (id.clone(), p.clone())))
+        .collect()
+}
+
 impl ListenerSupervisor {
     /// Construct a new listener supervisor.
     pub fn new() -> Self {
@@ -186,12 +198,8 @@ impl ListenerSupervisor {
         }
 
         // 2. Start configured shared listeners
-        let per_tunnel_passwords: HashMap<String, String> = config
-            .per_tunnel
-            .overrides
-            .iter()
-            .filter_map(|(id, ovr)| ovr.password.as_ref().map(|p| (id.clone(), p.clone())))
-            .collect();
+        let per_tunnel_passwords =
+            per_tunnel_passwords_from_overrides(&config.per_tunnel.overrides);
 
         for shared_cfg in &config.shared_listeners {
             let info = match self
@@ -559,17 +567,24 @@ impl ListenerSupervisor {
     pub async fn start_shared_listener(
         &self,
         settings: &SharedListenerSettings,
+        per_tunnel: &PerTunnelSettings,
         registry: &Arc<TunnelRegistry>,
         lifecycle: &Arc<LifecycleController>,
     ) -> Result<ActiveListenerInfo, CoreError> {
-        self.start_shared_listener_inner(settings, registry, lifecycle, None, HashMap::new())
+        let per_tunnel_passwords = per_tunnel_passwords_from_overrides(&per_tunnel.overrides);
+        self.start_shared_listener_inner(settings, registry, lifecycle, None, per_tunnel_passwords)
             .await
     }
 
     /// Start a single shared listener with explicit static health check parameters.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "public helper exposes the explicit health thresholds of start_shared_listener_with_options"
+    )]
     pub async fn start_shared_listener_with_health(
         &self,
         settings: &SharedListenerSettings,
+        per_tunnel: &PerTunnelSettings,
         registry: &Arc<TunnelRegistry>,
         lifecycle: &Arc<LifecycleController>,
         failure_threshold: usize,
@@ -580,7 +595,7 @@ impl ListenerSupervisor {
             registry,
             lifecycle,
             (failure_threshold, cooldown_duration),
-            HashMap::new(),
+            per_tunnel_passwords_from_overrides(&per_tunnel.overrides),
         )
         .await
     }

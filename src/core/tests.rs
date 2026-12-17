@@ -3825,7 +3825,14 @@ async fn test_shared_listener_health_override_and_dynamic_lifecycle_tracking() {
         ip_mode: None,
     };
     let info1 = supervisor
-        .start_shared_listener_with_health(&s1, &registry, &lifecycle, 1, Duration::from_secs(60))
+        .start_shared_listener_with_health(
+            &s1,
+            &crate::config::PerTunnelSettings::default(),
+            &registry,
+            &lifecycle,
+            1,
+            Duration::from_secs(60),
+        )
         .await
         .unwrap();
 
@@ -3837,7 +3844,12 @@ async fn test_shared_listener_health_override_and_dynamic_lifecycle_tracking() {
     entry.health.reset();
     lifecycle.set_health_check(2, Duration::from_secs(45));
     let info2 = supervisor
-        .start_shared_listener(&s1, &registry, &lifecycle)
+        .start_shared_listener(
+            &s1,
+            &crate::config::PerTunnelSettings::default(),
+            &registry,
+            &lifecycle,
+        )
         .await
         .unwrap();
 
@@ -5058,7 +5070,12 @@ async fn test_per_source_ip_fairness_greedy_ip_cannot_starve_other_ip() {
         ip_mode: None,
     };
     let info = supervisor
-        .start_shared_listener(&settings, &registry, &lifecycle)
+        .start_shared_listener(
+            &settings,
+            &crate::config::PerTunnelSettings::default(),
+            &registry,
+            &lifecycle,
+        )
         .await
         .expect("shared test listener should start");
     let port = info.address.port();

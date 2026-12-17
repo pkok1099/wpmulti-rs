@@ -45,7 +45,7 @@ use wpmulti::netstack::{DnsLruCache, QueryType, VirtualTunBridge, build_query, p
 use wpmulti::proxy::{
     DirectTunnelTarget, METHOD_NO_AUTH, METHOD_USER_PASS, PoolKeyword, SingleTunnelRouter,
     TargetAddr, TunnelRouter, TunnelSelector, build_socks5_udp_packet, extract_basic_auth,
-    handle_http, handle_socks5_with_addrs, parse_authority, parse_socks5_udp_packet,
+    handle_http_with_peer, handle_socks5_with_addrs, parse_authority, parse_socks5_udp_packet,
 };
 use wpmulti::tui::{TuiApp, TuiDataSource, format_bytes, render_dashboard};
 
@@ -675,7 +675,7 @@ async fn spawn_http_server_with_router(router: Arc<dyn TunnelRouter>) -> SocketA
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         if let Ok((stream, _)) = listener.accept().await {
-            let _ = handle_http(stream, router).await;
+            let _ = handle_http_with_peer(stream, router, None).await;
         }
     });
     addr

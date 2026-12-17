@@ -3203,10 +3203,14 @@ async fn test_doh_exchange_http() {
         socket.flush().await.unwrap();
     });
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let message = crate::netstack::doh::exchange_http(&mut stream, &query)
+    let (message, connection_close) = crate::netstack::doh::exchange_http(&mut stream, &query)
         .await
         .expect("DoH exchange succeeds");
     assert_eq!(message, response_msg, "exchange returns the DNS message");
+    assert!(
+        !connection_close,
+        "keep-alive response keeps the pooled connection"
+    );
     server.abort();
 }
 
@@ -3611,8 +3615,9 @@ async fn test_tun_doh_answer_concurrency_bounded() {
         assert!(started.is_ok(), "answer task {i} must start");
     }
 
-    // One more query: no permit is left, so it must fall through to
-    // normal routing instead of spawning a 33rd task.
+    // One more query: no permit is left. With a DoH resolver installed
+    // it must be dropped (fail closed), never routed as plaintext DNS,
+    // and no 33rd task may spawn.
     let query = build_query("example.com", QueryType::A, 0x4000).unwrap();
     let query_packet = tun_test_udp_packet([10, 0, 0, 2], [1, 1, 1, 1], 12400, 53, &query);
     peer.write_all(&query_packet)
@@ -3620,8 +3625,8 @@ async fn test_tun_doh_answer_concurrency_bounded() {
     assert!(
         tokio::time::timeout(Duration::from_millis(500), recv_a.recv(&mut pool))
             .await
-            .is_ok(),
-        "query past the answer limit must route through the tunnel instead of spawning"
+            .is_err(),
+        "query past the answer limit with a DoH resolver must be dropped, not forwarded as plaintext"
     );
     assert_eq!(
         count.load(std::sync::atomic::Ordering::SeqCst),
