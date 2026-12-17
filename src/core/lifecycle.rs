@@ -789,6 +789,19 @@ pub(crate) fn invalidate_endpoint_dns_cache(endpoint: &str) {
     ENDPOINT_DNS_CACHE.invalidate(endpoint);
 }
 
+/// Reject activation of an entry that a hot reload removed while we waited
+/// for its activation lock.
+fn ensure_entry_current(
+    registry: &TunnelRegistry,
+    entry: &Arc<TunnelEntry>,
+    id: &str,
+) -> Result<(), CoreError> {
+    if registry.get(id).is_none_or(|cur| !Arc::ptr_eq(entry, &cur)) {
+        return Err(CoreError::TunnelNotFound(id.to_string()));
+    }
+    Ok(())
+}
+
 impl LifecycleController {
     /// Construct a new lifecycle controller.
     pub fn new(
@@ -1154,16 +1167,7 @@ impl LifecycleController {
         let max_active = self.max_active_tunnels.load(Ordering::Relaxed);
         let active_or_activating_count = || {
             self.registry
-                .all_entries()
-                .into_iter()
-                .filter(|e| {
-                    e.id != target.id
-                        && matches!(
-                            *e.state.read(),
-                            TunnelState::Active | TunnelState::Activating
-                        )
-                })
-                .count()
+                .count_active_or_activating_excluding(&target.id)
         };
 
         if max_active != usize::MAX && active_or_activating_count() >= max_active {
@@ -1260,6 +1264,8 @@ impl LifecycleController {
         }
 
         let _lock = entry.activation_lock.lock().await;
+
+        ensure_entry_current(&self.registry, &entry, id)?;
 
         if entry.is_disabled() {
             return Err(CoreError::ActivationFailed(
@@ -1360,6 +1366,8 @@ impl LifecycleController {
         }
 
         let _lock = entry.activation_lock.lock().await;
+
+        ensure_entry_current(&self.registry, &entry, id)?;
 
         if entry.is_disabled() {
             return Err(CoreError::ActivationFailed(
@@ -1509,13 +1517,33 @@ impl LifecycleController {
         let (bridge, bridge_tx, bridge_rx) = VirtualTunBridge::new(mtu, DEFAULT_CHANNEL_CAPACITY);
         let builder = DeviceBuilder::new()
             .with_default_udp()
+            // The bridge already buffers both directions with its own
+            // channel and backpressure (BridgeIpSend::send awaits RX
+            // capacity; the smoltcp reactor owns the TX channel). The
+            // vendored gotatun can therefore hand the pair straight to
+            // the device tasks, dropping gotatun's extra buffered
+            // receive/send tasks and one channel hop per packet.
+            .unbuffered_ip_pair(true)
             // Request larger kernel UDP buffers than the OS default
             // (often ~208 KiB) so decrypt/reactor scheduling bursts
             // drop fewer datagrams before gotatun reads them. The
             // kernel may cap these at net.core.rmem_max/wmem_max;
             // gotatun logs and continues if the setsockopt fails.
-            .udp_recv_buffer_size(2 * 1024 * 1024)
-            .udp_send_buffer_size(1024 * 1024)
+            //
+            // Linux doubles SO_RCVBUF/SO_SNDBUF when applying it
+            // (`sk_rcvbuf = min(request, rmem_max) * 2`), so these
+            // requests cost 2 MiB + 1 MiB of kernel memory per *active*
+            // tunnel on a host whose rmem_max/wmem_max allow it. The
+            // previous 2 MiB + 1 MiB request asked for 4 MiB + 2 MiB
+            // there: 6 GiB of unreclaimable socket memory at the
+            // default `max_active_tunnels = 1000`. 1 MiB still holds
+            // ~700 full-size datagrams, far more than one scheduling
+            // slice of a multi-gigabit tunnel needs; throughput A/B
+            // (`throughput_e2e_wg`) is unchanged. On hosts that keep
+            // the stock rmem_max = 208 KiB both values clamp to the
+            // same ~416 KiB, so the default path is unaffected.
+            .udp_recv_buffer_size(1024 * 1024)
+            .udp_send_buffer_size(512 * 1024)
             .with_ip_pair(bridge_tx, bridge_rx);
         let device = Self::finish_device_build(
             builder,

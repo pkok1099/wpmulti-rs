@@ -1371,6 +1371,9 @@ async fn test_f11_eager_tunnel_starts_active() {
 
     let manager = TunnelManager::new(config, tunnels).unwrap();
     manager.start().await.unwrap();
+    // Listeners bind first now; await the background warm-up before
+    // asserting the warm pool.
+    manager.wait_for_warm_up().await;
 
     // The eager tunnel boots, and the warm-up complement tops the
     // pool up to 8 tunnels — with only two registered, the lazy
@@ -1386,12 +1389,12 @@ async fn test_f11_eager_tunnel_starts_active() {
 }
 
 #[tokio::test]
-async fn test_f11_eager_warmup_probe_runs_before_start_returns() {
-    // The startup warm-up probe pass must run before `start()` returns
-    // (so the first request finds live sessions, not dormant tunnels),
-    // and a probe failure must not fail startup: the eager tunnel here
-    // points at a dead endpoint, so the probe records one failure and
-    // `start()` still succeeds. Proved without a live peer — the
+async fn test_f11_eager_warmup_probe_runs_in_background() {
+    // The startup probe pass runs in the background warm-up task after
+    // listeners bind (so `start()` returns as soon as the daemon is
+    // reachable), and a probe failure must not fail startup: the eager
+    // tunnel here points at a dead endpoint, so the probe records one
+    // failure and `start()` still succeeds. Proved without a live peer — the
     // sandbox blocks UDP loopback, so a handshake-against-mock-peer
     // assertion cannot run here; the live path is verified by the host
     // measurement instead. The recorded failure count (>= 1, never 0)
@@ -1413,12 +1416,16 @@ async fn test_f11_eager_warmup_probe_runs_before_start_returns() {
 
     let manager = TunnelManager::new(config, tunnels).unwrap();
     manager.start().await.unwrap();
+    // The probe pass is now part of the background warm-up task
+    // (`start()` returns as soon as listeners are bound); await it to
+    // observe the recorded failure.
+    manager.wait_for_warm_up().await;
 
     let eager_entry = manager.registry().get("eager-boot").unwrap();
     assert_eq!(*eager_entry.state.read(), TunnelState::Active);
     assert!(
         eager_entry.health.consecutive_failures() >= 1,
-        "the warm-up probe pass must have run (and recorded its failure) before start() returned"
+        "the warm-up probe pass must have run (and recorded its failure) once warm-up completed"
     );
 
     // The warm-up complement tops the pool up to 8 tunnels, so the

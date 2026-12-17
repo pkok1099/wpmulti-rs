@@ -458,9 +458,9 @@ impl ActiveProber {
 
     /// Probe one tunnel by id (handshake + egress check): the boot
     /// warm-up complement (see
-    /// [`crate::core::TunnelManager::start_inner`]) warms tunnels
-    /// before the periodic prober's first pass. A probe failure only
-    /// records health; it never fails the caller.
+    /// [`crate::core::TunnelManager::start_inner`]) warms tunnels in
+    /// the background task started after listeners bind. A probe
+    /// failure only records health; it never fails the caller.
     pub(crate) async fn probe_single_by_id(
         registry: &Arc<TunnelRegistry>,
         id: &str,

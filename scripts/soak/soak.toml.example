@@ -1,0 +1,60 @@
+# Example daemon config for scripts/soak/soak.py.
+# The soak script assumes one tunnel config named wgcf-001.conf in config_dir,
+# dedicated SOCKS5 port 10000 (HTTP 20000), shared listeners on 11080 (SOCKS5)
+# and 11081 (HTTP), and the admin socket /tmp/wp-soak.sock. Main loop drives
+# wgcf-001 (port 10000) once per second; every SOAK_CYCLE_STEP iterations
+# (default 600 = ~10 minutes) it pauses long enough for idle_timeout=10s to
+# suspend the tunnel, verifies the Suspended state, then resumes it twice.
+# A single tunnel is used because cloned WireGuard profiles (same key/peer)
+# fight over the same WARP endpoint when several are active or probed at once.
+[global]
+config_dir = "/etc/wpmulti/conf.d"
+bind_address = "127.0.0.1"
+log_level = "info"
+max_active_tunnels = 1000
+dns_strategy = "tunnel_only"
+dns_preference = "ipv4_first"
+ip_mode = "dual_stack"
+
+[lifecycle]
+mode = "lazy"
+idle_timeout = "10s"
+handshake_timeout = "10s"
+
+[health_check]
+# Keep probe traffic minimal during a long data-path soak; lower for
+# production-like probe load.
+probe_interval = "600s"
+probe_timeout = "5s"
+
+[per_tunnel]
+enabled = true
+base_socks5_port = 10000
+base_http_port = 20000
+
+[[shared_listener]]
+name = "shared-socks"
+type = "socks5"
+bind = "127.0.0.1:11080"
+auth_mode = "per_tunnel"
+global_password = "soakpass"
+default_strategy = "round-robin"
+allow_anonymous = true
+pool = ["wgcf-001"]
+
+[[shared_listener]]
+name = "shared-http"
+type = "http"
+bind = "127.0.0.1:11081"
+auth_mode = "per_tunnel"
+global_password = "soakpass"
+default_strategy = "round-robin"
+allow_anonymous = true
+pool = ["wgcf-001"]
+
+[admin]
+enabled = true
+socket = "/tmp/wp-soak.sock"
+
+[tui]
+refresh_rate_ms = 1000

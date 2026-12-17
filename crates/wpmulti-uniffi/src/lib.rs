@@ -844,6 +844,12 @@ impl Engine {
             self.started.store(false, Ordering::SeqCst);
             return Err(EngineError::from(err));
         }
+        // Keep the pre-background-startup contract: when start() returns,
+        // the warm-pool complement/probe pass has run (Android has no
+        // on-demand activation on TUN route misses, so an empty VPN route
+        // table would drop the first packets). The proxy daemon's CLI does
+        // not wait here; it becomes reachable as soon as listeners bind.
+        self.manager.wait_for_warm_up().await;
         Ok(())
     }
 
@@ -881,6 +887,10 @@ impl Engine {
                 "tun mtu must be > 0".to_string(),
             ));
         }
+        // Serialize VPN attachment with any in-flight background warm-up:
+        // cancel and await it before picking the proxy-booted tunnel set to
+        // migrate, so no proxy-mode activation can escape migration.
+        self.manager.cancel_warm_up().await;
         let endpoint = {
             let mut guard = self.tun_endpoint.lock().await;
             if guard.is_some() {
@@ -924,8 +934,11 @@ impl Engine {
             *guard = Some(Arc::clone(&endpoint));
             endpoint
         };
-        self.manager.set_vpn_mode(true);
+        // Install the endpoint before flipping vpn_mode so an activation
+        // running concurrently cannot observe vpn_mode=true without an
+        // endpoint (which boot_tunnel_vpn fails closed on).
         self.manager.set_tun_endpoint(Some(Arc::clone(&endpoint)));
+        self.manager.set_vpn_mode(true);
         // Fail fast when migration is needed but no protector is
         // installed: every migration boot would fail closed, and a
         // half-migrated engine is worse than a refused attach.

@@ -416,6 +416,30 @@ fn test_bridge_syn_retransmit_counter() {
     assert_eq!(counters.snapshot().syn_retransmits, 2);
 }
 
+#[test]
+fn test_bridge_syn_map_stays_bounded_above_cap() {
+    let (bridge, _ip_send, _ip_recv) = VirtualTunBridge::new(DEFAULT_MTU, 128);
+    let counters = bridge.counters();
+    let cap = crate::netstack::bridge::MAX_REMEMBERED_SYNS;
+
+    // More new dials than the map can hold: the generation rotates, so a
+    // later SYN never pays a scan that grows with the connection rate.
+    for i in 0..(cap * 3) {
+        let port = 49152 + (i % 14000) as u16;
+        counters.note_outgoing_packet(&syn_v4(port, i as u32));
+    }
+    assert!(
+        counters.remembered_syns() <= cap,
+        "remembered SYN map must stay bounded at {cap}"
+    );
+
+    // The most recent dial is still tracked, so its retransmit counts.
+    let last = cap * 3 - 1;
+    let port = 49152 + (last % 14000) as u16;
+    counters.note_outgoing_packet(&syn_v4(port, last as u32));
+    assert_eq!(counters.snapshot().syn_retransmits, 1);
+}
+
 #[tokio::test]
 async fn test_bridge_tx_full_stall_episode_counts_once_per_episode() {
     use gotatun::tun::IpRecv;

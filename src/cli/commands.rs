@@ -115,7 +115,8 @@ pub async fn graceful_shutdown(
     }
     manager.listeners().begin_shutdown(drain_timeout);
 
-    // 2. Stop background workers (ActiveProber & idle reaper) before draining/closing tunnels
+    // 2. Stop background workers (warm-up, ActiveProber & idle reaper) before draining/closing tunnels
+    manager.cancel_warm_up().await;
     manager.prober().stop().await;
     manager.lifecycle().stop_background_tasks().await;
 

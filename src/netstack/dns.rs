@@ -572,6 +572,28 @@ fn build_fallback_servers(fallback: SocketAddr) -> Vec<SocketAddr> {
     servers
 }
 
+/// Upstream DNS servers plus their pre-rendered cache-key scope, held
+/// under one lock so lookups snapshot both atomically.
+#[derive(Debug)]
+struct DnsUpstreams {
+    servers: Vec<SocketAddr>,
+    scope: String,
+}
+
+/// Snapshot of one DNS lookup: the caller's request context plus the
+/// cache key and the mode-filtered upstream servers taken from the same
+/// upstream state. Grouped so internal resolve helpers stay within the
+/// argument-count limit.
+#[derive(Clone, Copy)]
+struct DnsLookup<'a> {
+    stack: &'a VirtualNetworkStack,
+    domain: &'a str,
+    mode: crate::config::IpMode,
+    prefer_v6: bool,
+    cache_key: &'a str,
+    servers: &'a [SocketAddr],
+}
+
 /// In-tunnel DNS resolver guaranteeing zero host DNS leaks.
 ///
 /// The cache is reference-counted so several resolvers can share one
@@ -588,7 +610,13 @@ fn build_fallback_servers(fallback: SocketAddr) -> Vec<SocketAddr> {
 #[derive(Debug)]
 pub struct InTunnelDnsResolver {
     has_configured_dns: bool,
-    dns_servers: RwLock<Vec<SocketAddr>>,
+    /// Upstream DNS server list together with its pre-rendered, sorted
+    /// cache-key scope. Both live under one lock: a lookup snapshots
+    /// the scope and the server list together, so a concurrent
+    /// `set_dns_fallback` can never pair an old scope key with new
+    /// upstreams (which would cache an answer under the wrong scope in
+    /// the shared front cache).
+    dns_upstreams: RwLock<DnsUpstreams>,
     cache: Arc<DnsLruCache>,
     timeout: Duration,
     max_retries: usize,
@@ -628,9 +656,10 @@ impl InTunnelDnsResolver {
             build_fallback_servers(fallback)
         };
 
+        let scope = Self::render_scope(&servers);
         Self {
             has_configured_dns,
-            dns_servers: RwLock::new(servers),
+            dns_upstreams: RwLock::new(DnsUpstreams { servers, scope }),
             cache,
             timeout: Duration::from_secs(2),
             max_retries: 2,
@@ -643,13 +672,32 @@ impl InTunnelDnsResolver {
     /// Update the fallback DNS servers dynamically when the tunnel has no explicit `.conf` `DNS`.
     pub fn set_dns_fallback(&self, fallback: SocketAddr) {
         if !self.has_configured_dns {
-            *self.dns_servers.write() = build_fallback_servers(fallback);
+            let servers = build_fallback_servers(fallback);
+            let scope = Self::render_scope(&servers);
+            // Server list and rendered scope update atomically together.
+            *self.dns_upstreams.write() = DnsUpstreams { servers, scope };
         }
+    }
+
+    /// Render the sorted upstream server list used as a cache-key scope.
+    fn render_scope(servers: &[SocketAddr]) -> String {
+        use std::fmt::Write as _;
+        let mut sorted: Vec<&SocketAddr> = servers.iter().collect();
+        sorted.sort();
+        let mut scope = String::new();
+        for (i, server) in sorted.iter().enumerate() {
+            if i > 0 {
+                scope.push(',');
+            }
+            // Writing to a String cannot fail.
+            let _ = write!(scope, "{server}");
+        }
+        scope
     }
 
     /// Return the active upstream DNS server list.
     pub fn dns_servers(&self) -> Vec<SocketAddr> {
-        self.dns_servers.read().clone()
+        self.dns_upstreams.read().servers.clone()
     }
 
     /// Configure the DNS resolution strategy (`TunnelOnly`, `TunnelFirst`, `Host`).
@@ -731,18 +779,55 @@ impl InTunnelDnsResolver {
     /// which is keyed the same way). Host-strategy lookups use the
     /// separate `host|` namespace instead, so a host-resolver answer
     /// is never served as a tunnel answer.
+    #[cfg(test)]
     fn cache_key(&self, mode: crate::config::IpMode, prefer_v6: bool, domain: &str) -> String {
         if self.dns_strategy() == crate::config::toml_config::DnsStrategy::Host {
             return Self::host_cache_key(mode, prefer_v6, domain);
         }
-        let mut servers = self.dns_servers();
-        servers.sort();
-        let scope = servers
-            .iter()
-            .map(SocketAddr::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        format!("{scope}|{}", Self::mode_cache_key(mode, prefer_v6, domain))
+        let scope = self.dns_upstreams.read();
+        Self::compose_cache_key(&scope.scope, mode, prefer_v6, domain)
+    }
+
+    /// Build a lookup key from an already-snapshotted upstream scope.
+    fn compose_cache_key(
+        scope: &str,
+        mode: crate::config::IpMode,
+        prefer_v6: bool,
+        domain: &str,
+    ) -> String {
+        let mode_prefix = match mode {
+            crate::config::IpMode::DualStack => {
+                if prefer_v6 {
+                    "ds6:"
+                } else {
+                    "ds4:"
+                }
+            }
+            crate::config::IpMode::Ipv4Only => "v4:",
+            crate::config::IpMode::Ipv6Only => "v6:",
+        };
+        let mut key = String::with_capacity(scope.len() + 1 + mode_prefix.len() + domain.len());
+        key.push_str(scope);
+        key.push('|');
+        key.push_str(mode_prefix);
+        key.push_str(domain);
+        key
+    }
+
+    /// Snapshot the cache key and the mode-filtered upstream list from a
+    /// single read of the upstream state, so the key and the servers the
+    /// query is sent to always belong to the same configuration.
+    fn lookup_snapshot(
+        &self,
+        mode: crate::config::IpMode,
+        prefer_v6: bool,
+        domain: &str,
+    ) -> (String, Vec<SocketAddr>) {
+        let upstreams = self.dns_upstreams.read();
+        let key = Self::compose_cache_key(&upstreams.scope, mode, prefer_v6, domain);
+        let servers = Self::effective_servers_from(&upstreams.servers, mode);
+        drop(upstreams);
+        (key, servers)
     }
 
     /// Cache key for a host-resolver answer: its own namespace, never
@@ -781,7 +866,12 @@ impl InTunnelDnsResolver {
         }
 
         let prefer_v6 = self.prefer_ipv6.load(Ordering::Relaxed);
-        let cache_key = self.cache_key(mode, prefer_v6, trimmed);
+        let (cache_key, servers) =
+            if self.dns_strategy() == crate::config::toml_config::DnsStrategy::Host {
+                (Self::host_cache_key(mode, prefer_v6, trimmed), Vec::new())
+            } else {
+                self.lookup_snapshot(mode, prefer_v6, trimmed)
+            };
 
         // Check LRU cache
         if let Some(cached) = self.cache.get(&cache_key) {
@@ -793,9 +883,15 @@ impl InTunnelDnsResolver {
         // (a stampede when the cache entry expires under load). A waiter
         // that arrives after the leader's query already went slow may
         // hedge with its own query instead (see `resolve_singleflight`).
-        let shared = self
-            .resolve_singleflight(stack, trimmed, mode, prefer_v6, &cache_key)
-            .await;
+        let lookup = DnsLookup {
+            stack,
+            domain: trimmed,
+            mode,
+            prefer_v6,
+            cache_key: &cache_key,
+            servers: &servers,
+        };
+        let shared = self.resolve_singleflight(&lookup).await;
 
         match shared {
             Ok(ips) => Ok((*ips).clone()),
@@ -827,59 +923,47 @@ impl InTunnelDnsResolver {
     /// would keep being selected instead of tripping `Unhealthy`).
     /// A failed shared query is retried across tunnels instead, by
     /// the pool failover's attempt 2.
-    async fn resolve_singleflight(
-        &self,
-        stack: &VirtualNetworkStack,
-        domain: &str,
-        mode: crate::config::IpMode,
-        prefer_v6: bool,
-        cache_key: &str,
-    ) -> SharedDnsResult {
-        let (entry, created) = self.cache.inflight_entry(cache_key).await;
+    async fn resolve_singleflight(&self, lookup: &DnsLookup<'_>) -> SharedDnsResult {
+        let lookup = *lookup;
+        let (entry, created) = self.cache.inflight_entry(lookup.cache_key).await;
         if !created
             && entry.created_at.elapsed() > SINGLEFLIGHT_HEDGE_AGE
             && !entry.hedge_started.swap(true, Ordering::Relaxed)
-            && let Ok(ips) = self
-                .resolve_uncached(stack, domain, mode, prefer_v6, cache_key)
-                .await
+            && let Ok(ips) = self.resolve_uncached(&lookup).await
         {
             return Ok(Arc::new(ips));
         }
         let shared = entry
             .cell
             .get_or_init(|| async {
-                match self
-                    .resolve_uncached(stack, domain, mode, prefer_v6, cache_key)
-                    .await
-                {
+                match self.resolve_uncached(&lookup).await {
                     Ok(ips) => Ok(Arc::new(ips)),
                     Err(err) => Err(Arc::new(err)),
                 }
             })
             .await
             .clone();
-        self.cache.remove_inflight(cache_key, &entry).await;
+        self.cache.remove_inflight(lookup.cache_key, &entry).await;
         shared
     }
 
     /// Perform the actual upstream lookup (host or in-tunnel) and populate
     /// the cache on success. Called once per cache key via singleflight.
-    async fn resolve_uncached(
-        &self,
-        stack: &VirtualNetworkStack,
-        trimmed: &str,
-        mode: crate::config::IpMode,
-        prefer_v6: bool,
-        cache_key: &str,
-    ) -> Result<Vec<IpAddr>, io::Error> {
+    async fn resolve_uncached(&self, lookup: &DnsLookup<'_>) -> Result<Vec<IpAddr>, io::Error> {
+        let DnsLookup {
+            stack,
+            domain: trimmed,
+            mode,
+            prefer_v6,
+            cache_key,
+            servers,
+        } = *lookup;
         let strategy = self.dns_strategy();
         if strategy == crate::config::toml_config::DnsStrategy::Host {
             let ips = self.resolve_via_host(trimmed, mode, prefer_v6).await?;
             self.cache.insert(cache_key, ips.clone(), 60);
             return Ok(ips);
         }
-
-        let servers = self.effective_servers(mode);
 
         // Query tunnel DNS servers strictly inside the WireGuard tunnel
         let mut last_err = io::Error::new(io::ErrorKind::TimedOut, "DNS resolution timed out");
@@ -888,7 +972,7 @@ impl InTunnelDnsResolver {
         // A 3s deadline consumed nearly the whole budget on one tunnel.
         let dns_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
 
-        'servers: for &server in &servers {
+        'servers: for &server in servers {
             for retry in 0..self.max_retries {
                 let Some(remaining) =
                     dns_deadline.checked_duration_since(tokio::time::Instant::now())
@@ -959,10 +1043,11 @@ impl InTunnelDnsResolver {
         Err(last_err)
     }
 
-    fn effective_servers(&self, mode: crate::config::IpMode) -> Vec<SocketAddr> {
-        let mut servers: Vec<SocketAddr> = self
-            .dns_servers
-            .read()
+    fn effective_servers_from(
+        configured: &[SocketAddr],
+        mode: crate::config::IpMode,
+    ) -> Vec<SocketAddr> {
+        let mut servers: Vec<SocketAddr> = configured
             .iter()
             .copied()
             .filter(|s| mode.allows_ip(s.ip()))
@@ -997,7 +1082,10 @@ impl InTunnelDnsResolver {
         timeout: Duration,
     ) -> Result<(), io::Error> {
         let mode = self.ip_mode();
-        let servers = self.effective_servers(mode);
+        let servers = {
+            let upstreams = self.dns_upstreams.read();
+            Self::effective_servers_from(&upstreams.servers, mode)
+        };
         let Some(&server) = servers.first() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1356,4 +1444,61 @@ fn decode_name(buf: &[u8], mut offset: usize, depth: usize) -> Option<(String, u
         offset += usize::from(len);
     }
     Some((labels.join("."), jumped_next?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InTunnelDnsResolver;
+    use crate::config::IpMode;
+    use std::net::{IpAddr, SocketAddr};
+
+    #[test]
+    fn test_cache_key_scope_is_stable_and_tracks_fallback() {
+        let resolver = InTunnelDnsResolver::new(&[]);
+        assert_eq!(
+            resolver.cache_key(IpMode::DualStack, false, "example.com"),
+            "1.0.0.1:53,1.1.1.1:53|ds4:example.com"
+        );
+        assert_eq!(
+            resolver.cache_key(IpMode::Ipv6Only, true, "example.com"),
+            "1.0.0.1:53,1.1.1.1:53|v6:example.com"
+        );
+
+        // Changing the fallback rebuilds the cached scope so the key
+        // changes with the upstream list (no stale-scope cache hits).
+        resolver.set_dns_fallback("9.9.9.9:53".parse().unwrap());
+        assert_eq!(
+            resolver.cache_key(IpMode::DualStack, false, "example.com"),
+            "1.0.0.1:53,1.1.1.1:53,9.9.9.9:53|ds4:example.com"
+        );
+    }
+
+    #[test]
+    fn test_configured_dns_ignores_fallback_update() {
+        let configured: IpAddr = "9.9.9.9".parse().unwrap();
+        let resolver = InTunnelDnsResolver::new(&[configured]);
+        assert_eq!(
+            resolver.dns_servers(),
+            vec!["9.9.9.9:53".parse::<SocketAddr>().unwrap()]
+        );
+        resolver.set_dns_fallback("8.8.8.8:53".parse().unwrap());
+        assert_eq!(
+            resolver.dns_servers(),
+            vec!["9.9.9.9:53".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            resolver.cache_key(IpMode::DualStack, false, "example.com"),
+            "9.9.9.9:53|ds4:example.com"
+        );
+    }
+
+    #[test]
+    fn test_cache_key_host_namespace() {
+        let resolver = InTunnelDnsResolver::new(&[]);
+        resolver.set_dns_strategy(crate::config::toml_config::DnsStrategy::Host);
+        assert_eq!(
+            resolver.cache_key(IpMode::DualStack, true, "example.com"),
+            "host|ds6:example.com"
+        );
+    }
 }

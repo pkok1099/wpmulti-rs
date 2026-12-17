@@ -30,7 +30,7 @@ eager_tunnels = ["wgcf-001"]        # tunnels kept always-on even when mode = "l
 [health_check]
 threshold = 3                       # consecutive failures before marking unhealthy (circuit breaker)
 cooldown = "30s"                    # cooldown period before attempting half-open recovery
-probe_interval = "30s"              # active probe interval for eager tunnels (force_handshake)
+probe_interval = "30s"              # active probe interval for active tunnels (force_handshake + egress check)
 probe_timeout = "5s"                # active probe handshake timeout
 
 [per_tunnel]
@@ -114,16 +114,18 @@ directory keeps `./confs` verbatim.
 ### `[lifecycle]`
 - `mode`:
   - `lazy` (default): Tunnels start dormant, wake on first proxy connection, and suspend after `idle_timeout` with 0 active connections.
-  - `eager`: All tunnels are activated immediately at startup.
-- `idle_timeout` (default `"5m"`): Time after the last connection closes before a lazy tunnel is suspended.
-- `eager_tunnels`: List of specific `tunnel_id`s to keep always active even in `lazy` mode.
+  - `eager`: Tunnels are activated in parallel at startup (bounded to 64 concurrent boots, capped at `max_active_tunnels`). Eager tunnels beyond the cap stay dormant and activate on demand. Boots that run complete before listeners bind; a boot failure aborts startup. The initial handshake probe pass runs in the background after listeners bind (see below).
+- `idle_timeout` (default `"5m"`): Time after the last connection closes before a lazy tunnel is suspended. A suspended tunnel's stack is closed after `max(2 * idle_timeout, 300s)` of inactivity.
+- `eager_tunnels`: List of specific `tunnel_id`s to keep active even in `lazy` mode (subject to the same `max_active_tunnels` cap). At startup these are booted before listeners bind; their initial handshake probe runs in the background with the warm-up task (see below).
+
+**Startup order.** Eager tunnel boots happen first (device setup, no handshake wait), then all listener sockets are bound, so the daemon is reachable shortly after start. After listeners are bound, a background task boots the warm-pool complement (lowest tunnel IDs up to 8 warm tunnels, staggered 300–500 ms with jitter), probes them, runs the initial probe pass over active/eager tunnels, and then starts the periodic active prober. A proxy request that arrives before warm-up finishes activates its tunnel on demand, serialized with any warm-up boot by the per-tunnel activation lock. The Admin API/TUI may show tunnels become `Active` during this background warm-up. The Android VPN engine has no on-demand route activation, so `Engine::start()` waits for the warm-up task to finish before returning.
 
 ### `[health_check]`
 - `threshold` (default `3`): Consecutive failures before the circuit breaker marks a tunnel unhealthy.
 - `cooldown` (default `"30s"`): Cooldown period before a half-open recovery trial is attempted.
-- `probe_interval` (default `"30s"`): Active probe interval for eager tunnels (force_handshake).
-- `probe_timeout` (default `"5s"`): Active probe handshake timeout.
-- A tunnel starts as `unknown` (never proven) and becomes `healthy` only after its first successful handshake or probe; it is never reported as healthy before that.
+- `probe_interval` (default `"30s"`): Active probe interval for active tunnels (force_handshake + egress check). The periodic prober starts at the end of the background warm-up task, after the initial probe pass.
+- `probe_timeout` (default `"5s"`): Active probe handshake timeout. Because the initial probe pass waits for at most one timeout per tunnel slot, a large eager set can keep the background warm-up busy while the daemon is already serving traffic; it no longer delays listener binding.
+- A tunnel starts as `untested` (never proven) and becomes `healthy` only after its first successful handshake or probe; it is never reported as healthy before that (`/status` exposes `untested_tunnels`).
 
 ### `[per_tunnel]`
 - Assigns dedicated local ports sequentially (sorted by `tunnel_id`), skipping any port overridden under `[per_tunnel.overrides.<tunnel_id>]`.

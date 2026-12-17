@@ -66,11 +66,14 @@ static SHARED_PROXY_CONN_SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
 /// tunnel can never go idle either.
 pub(crate) const CONNECT_IDLE_TIMEOUT: Duration = Duration::from_mins(5);
 
-/// Relay read buffer size per direction (64 KiB, matching the
-/// smoltcp TX buffer and a quarter of the RX window). The previous
-/// 8 KiB forced a read/write/watch-notify cycle every 8 KiB even
-/// when a full window was already buffered.
-pub(crate) const RELAY_BUF_SIZE: usize = 64 * 1024;
+/// Relay read buffer size per direction (16 KiB).
+///
+/// Was 64 KiB. The read/write/idle-watch cycle per 16 KiB is cheap (a
+/// 20 MB/s session does ~1280 cycles/s), while the two relay directions
+/// can now commit 32 KiB instead of 128 KiB per streaming connection
+/// (only pages actually filled by a read are committed, so short
+/// request/response sessions pay less still).
+pub(crate) const RELAY_BUF_SIZE: usize = 16 * 1024;
 
 /// Session-wide relay activity for the idle watchdog.
 ///

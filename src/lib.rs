@@ -48,8 +48,8 @@ pub use core::{
     ActiveListenerInfo, ActiveProber, ActiveTunnel, CoreError, DedicatedTunnelRouter,
     GuardedStream, GuardedTunnelTarget, HealthStatus, LifecycleController, ListenerSupervisor,
     MeteredStream, MeteredUdpSocket, MultiTenantRouter, ProtectedUdpFactory, ReloadReport,
-    SocketProtector, TunnelConnGuard, TunnelEntry, TunnelHealthTracker, TunnelManager,
-    TunnelRegistry, TunnelState, TunnelStats, TunnelSummary, WgDevice,
+    SocketProtector, TunnelAggregateStats, TunnelConnGuard, TunnelEntry, TunnelHealthTracker,
+    TunnelManager, TunnelRegistry, TunnelState, TunnelStats, TunnelSummary, WgDevice,
 };
 pub use netstack::{
     BridgeIpRecv, BridgeIpSend, DEFAULT_CHANNEL_CAPACITY, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MTU,

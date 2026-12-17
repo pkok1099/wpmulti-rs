@@ -587,19 +587,24 @@ async fn handle_http_connect<S: AsyncRead + AsyncWrite + Unpin>(
     // ends with no response bytes, it is a failed session even
     // though the copy returns `Ok` — log it before returning, or
     // the client's "empty reply" leaves no trace.
-    let retry = crate::proxy::ZeroResponseRetry::new(
-        &router,
-        selector,
-        &target,
-        client.credentials,
-        "HTTP",
-        leftover,
-    );
+    // See the SOCKS5 handler: a `ById` selector has no second tunnel
+    // to re-dial, so the retry/silence replay context would only cost
+    // the 64 KiB prefix capture (and a lock + copy per upload chunk).
+    let retry = (!matches!(selector, TunnelSelector::ById(_))).then(|| {
+        crate::proxy::ZeroResponseRetry::new(
+            &router,
+            selector,
+            &target,
+            client.credentials,
+            "HTTP",
+            leftover,
+        )
+    });
     let outcome = crate::proxy::copy_bidirectional_with_zero_response_retry(
         &mut stream,
         tunnel_stream,
         crate::proxy::CONNECT_IDLE_TIMEOUT,
-        Some(retry),
+        retry,
         &mut tunnel_id,
     )
     .await;

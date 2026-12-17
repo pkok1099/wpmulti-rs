@@ -188,8 +188,11 @@ async fn test_eager_tunnel_activation() {
     assert_eq!(manager.tunnel_count(), 2);
     assert_eq!(manager.active_tunnel_count(), 0);
 
-    // Start manager
+    // Start manager, then wait for the background warm-up task
+    // (listeners bind before warm-up runs; the pool assertions below
+    // need the warm-up to have finished).
     manager.start().await.unwrap();
+    manager.wait_for_warm_up().await;
 
     // Verify eager tunnel was automatically booted — and the
     // warm-up complement tops the pool up to 8 tunnels, so with
@@ -230,6 +233,9 @@ async fn test_boot_warm_up_complement_tops_up_to_eight_tunnels() {
     let manager = TunnelManager::new(config, tunnels).unwrap();
     assert_eq!(manager.tunnel_count(), 11);
     manager.start().await.unwrap();
+    // Warm-up now runs in the background after listeners bind; await it
+    // before asserting the warm pool.
+    manager.wait_for_warm_up().await;
 
     // One eager + seven lowest-id lazy tunnels = 8 warm tunnels.
     assert_eq!(manager.active_tunnel_count(), 8);
@@ -251,6 +257,47 @@ async fn test_boot_warm_up_complement_tops_up_to_eight_tunnels() {
         );
     }
 
+    manager.stop().await.unwrap();
+    assert_eq!(manager.active_tunnel_count(), 0);
+}
+
+#[tokio::test]
+async fn test_start_returns_before_background_warm_up_and_stop_cancels_it() {
+    let mut config = MainConfig::default();
+    config.per_tunnel.enabled = false;
+    config.shared_listeners.clear();
+    // A dead endpoint with a long probe timeout: if start() awaited the
+    // background probe pass it would take at least this long.
+    config.health_check.probe_timeout = Duration::from_secs(2);
+
+    let manager =
+        TunnelManager::new(config, vec![make_test_tunnel_config("wgcf-lazy-bg-01")]).unwrap();
+    let started = tokio::time::Instant::now();
+    manager.start().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "start() must return after listeners bind, not wait for background warm-up/probes (took {:?})",
+        started.elapsed()
+    );
+    // stop() must cancel the in-flight background warm-up and leave no
+    // active tunnel behind (the warm-up child may have started booting).
+    manager.stop().await.unwrap();
+    assert_eq!(manager.active_tunnel_count(), 0);
+}
+
+#[tokio::test]
+async fn test_two_concurrent_wait_for_warm_up_callers_both_complete() {
+    let mut config = MainConfig::default();
+    config.per_tunnel.enabled = false;
+    config.shared_listeners.clear();
+    config.health_check.probe_timeout = Duration::from_millis(100);
+    let manager =
+        TunnelManager::new(config, vec![make_test_tunnel_config("wgcf-lazy-wait-01")]).unwrap();
+    manager.start().await.unwrap();
+    let (a, b) = tokio::join!(manager.wait_for_warm_up(), manager.wait_for_warm_up());
+    let _ = (a, b);
+    // Both waiters observed completion, and the handle was not consumed so
+    // stop can still cancel/clean up.
     manager.stop().await.unwrap();
     assert_eq!(manager.active_tunnel_count(), 0);
 }
@@ -616,6 +663,53 @@ async fn test_dedicated_and_shared_listeners() {
     assert!(stream_res.is_ok(), "must connect to dedicated listener");
 
     // Clean shutdown
+    supervisor.stop().await;
+}
+
+// Regression: an idle accept loop must not hold a daemon-wide
+// connection permit, or 2000 default dedicated listeners park half of
+// the 4096-connection budget before any client connects.
+#[tokio::test]
+async fn test_idle_listener_does_not_hold_global_permit() {
+    let registry = Arc::new(TunnelRegistry::new());
+    registry
+        .register(TunnelEntry::new(
+            "wgcf-listen-permit",
+            make_test_tunnel_config("wgcf-listen-permit"),
+            LifecycleMode::Lazy,
+        ))
+        .unwrap();
+    let lifecycle = LifecycleController::new(
+        Arc::clone(&registry),
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+    );
+    let supervisor = ListenerSupervisor::new();
+    let before = supervisor.available_global_permits();
+    let temp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = temp_listener.local_addr().unwrap().port();
+    drop(temp_listener);
+    supervisor
+        .start_dedicated_listeners(
+            &PerTunnelSettings {
+                enabled: true,
+                base_socks5_port: Some(port),
+                base_http_port: None,
+                overrides: std::collections::HashMap::new(),
+            },
+            None,
+            "127.0.0.1".parse().unwrap(),
+            &registry,
+            &lifecycle,
+        )
+        .await
+        .expect("dedicated listener should start");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        supervisor.available_global_permits(),
+        before,
+        "idle listener loop parked a global connection permit"
+    );
     supervisor.stop().await;
 }
 

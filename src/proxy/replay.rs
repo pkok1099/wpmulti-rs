@@ -1664,17 +1664,20 @@ where
         }
         // Heap buffers: RELAY_BUF_SIZE stack buffers would push this
         // future (and every caller awaiting it) past the large-future
-        // threshold.
+        // threshold. The secondary buffer is allocated only when a
+        // secondary leg actually arrives: most sessions never race one,
+        // and every connection paid this relay-buffer-sized slot for the
+        // whole session (about a third of the standing relay memory).
         let mut buf_p = vec![0u8; RELAY_BUF_SIZE].into_boxed_slice();
-        let mut buf_s = vec![0u8; RELAY_BUF_SIZE].into_boxed_slice();
+        let mut buf_s: Option<Box<[u8]>> = None;
         loop {
             let read = tokio::select! {
                 biased;
                 res = self.primary_read.read(&mut buf_p[..]) => Read::Primary(res),
                 res = async {
-                    match self.secondary.as_mut() {
-                        Some(leg) => leg.stream.read(&mut buf_s[..]).await,
-                        None => std::future::pending().await,
+                    match (self.secondary.as_mut(), buf_s.as_mut()) {
+                        (Some(leg), Some(buf)) => leg.stream.read(&mut buf[..]).await,
+                        _ => std::future::pending().await,
                     }
                 } => Read::Secondary(res),
                 res = async {
@@ -1696,7 +1699,7 @@ where
                 }
                 Read::Primary(Err(e)) => Some(Self::on_primary_err(e)),
                 Read::Secondary(Ok(n)) => {
-                    let Some(chunk) = buf_s.get(..n) else {
+                    let Some(chunk) = buf_s.as_ref().and_then(|buf| buf.get(..n)) else {
                         return RaceReaderDone::PrimaryFailed(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "relay read overran its buffer",
@@ -1707,6 +1710,9 @@ where
                 Read::Secondary(Err(e)) => self.on_secondary_err(&e),
                 Read::Arrived(res) => {
                     self.on_secondary_arrived(res);
+                    if self.secondary.is_some() && buf_s.is_none() {
+                        buf_s = Some(vec![0u8; RELAY_BUF_SIZE].into_boxed_slice());
+                    }
                     None
                 }
             };

@@ -236,65 +236,29 @@ fn parse_query_params(query: Option<&str>) -> HashMap<String, String> {
 }
 
 fn handle_status_request(manager: &Arc<TunnelManager>, uptime_secs: u64) -> HttpResponse {
-    let stats = manager.get_tunnel_stats();
-    let total_tunnels = stats.len();
-    let active_tunnels = stats
-        .iter()
-        .filter(|s| s.state == TunnelState::Active)
-        .count();
-    let suspended_tunnels = stats
-        .iter()
-        .filter(|s| s.state == TunnelState::Suspended)
-        .count();
-    let dormant_tunnels = stats
-        .iter()
-        .filter(|s| s.state == TunnelState::Dormant)
-        .count();
-    let disabled_tunnels = stats.iter().filter(|s| s.disabled).count();
-    let healthy_tunnels = stats
-        .iter()
-        .filter(|s| s.health == crate::core::HealthStatus::Healthy)
-        .count();
-    let untested_tunnels = stats
-        .iter()
-        .filter(|s| s.health == crate::core::HealthStatus::Untested)
-        .count();
-    let unhealthy_tunnels = stats
-        .iter()
-        .filter(|s| s.health == crate::core::HealthStatus::Unhealthy)
-        .count();
-    let half_open_tunnels = stats
-        .iter()
-        .filter(|s| s.health == crate::core::HealthStatus::HalfOpen)
-        .count();
-    let dead_tunnels = stats
-        .iter()
-        .filter(|s| s.health == crate::core::HealthStatus::Dead)
-        .count();
-    let total_connections: u64 = stats.iter().map(|s| s.total_conns).sum();
-    let active_connections: usize = stats.iter().map(|s| s.active_conns).sum();
-    let rx_bytes: u64 = stats.iter().map(|s| s.rx_bytes).sum();
-    let tx_bytes: u64 = stats.iter().map(|s| s.tx_bytes).sum();
+    // One allocation-free pass over the registry instead of building a
+    // `TunnelSummary` (id + endpoint clones) per tunnel just to count.
+    let agg = manager.get_aggregate_stats();
     let listeners = manager.listeners().list_listeners();
 
     HttpResponse::ok_json(&json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": uptime_secs,
-        "total_tunnels": total_tunnels,
-        "active_tunnels": active_tunnels,
-        "suspended_tunnels": suspended_tunnels,
-        "dormant_tunnels": dormant_tunnels,
-        "disabled_tunnels": disabled_tunnels,
-        "healthy_tunnels": healthy_tunnels,
-        "untested_tunnels": untested_tunnels,
-        "half_open_tunnels": half_open_tunnels,
-        "unhealthy_tunnels": unhealthy_tunnels,
-        "dead_tunnels": dead_tunnels,
-        "total_connections": total_connections,
-        "active_connections": active_connections,
-        "rx_bytes": rx_bytes,
-        "tx_bytes": tx_bytes,
+        "total_tunnels": agg.total,
+        "active_tunnels": agg.active,
+        "suspended_tunnels": agg.suspended,
+        "dormant_tunnels": agg.dormant,
+        "disabled_tunnels": agg.disabled,
+        "healthy_tunnels": agg.healthy,
+        "untested_tunnels": agg.untested,
+        "half_open_tunnels": agg.half_open,
+        "unhealthy_tunnels": agg.unhealthy,
+        "dead_tunnels": agg.dead,
+        "total_connections": agg.total_connections,
+        "active_connections": agg.active_connections,
+        "rx_bytes": agg.rx_bytes,
+        "tx_bytes": agg.tx_bytes,
         "listeners": listeners,
         // Whether the configured proxy listener set is actually bound: an
         // empty `listeners` array alone cannot tell "none configured"
