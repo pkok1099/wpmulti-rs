@@ -103,6 +103,19 @@ pub(crate) const fn is_forbidden_destination_ip(ip: IpAddr) -> bool {
                 return is_forbidden_ipv4(v4);
             }
             let segs = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (::a.b.c.d, ::/96) embeds an
+            // IPv4 address; apply the same IPv4 policy so e.g. ::127.0.0.1
+            // or ::10.0.0.1 cannot bypass the destination filter.
+            if segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+            {
+                let o = v6.octets();
+                return is_forbidden_ipv4(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+            }
             // NAT64 well-known prefix 64:ff9b::/96
             if segs[0] == 0x0064
                 && segs[1] == 0xff9b
@@ -2629,31 +2642,36 @@ pub const FAILED_AUTH_WINDOW: Duration = Duration::from_secs(300);
 /// operator who mistypes is never locked out permanently.
 pub const FAILED_AUTH_BLOCK_DURATION: Duration = Duration::from_secs(60);
 
-/// Upper bound on tracked source IPs: once exceeded, entries whose
-/// window or block already expired are dropped, so a spray of fresh
-/// IPs cannot grow the map without bound.
-const MAX_TRACKED_AUTH_IPS: usize = 1024;
+/// Upper bound on tracked (source IP, credential scope) records: once
+/// exceeded, expired entries are dropped and the oldest remaining entry is
+/// evicted per new scope, so a spray of fresh IPs/usernames cannot grow the
+/// map without bound or turn accounting into quadratic work.
+const MAX_TRACKED_AUTH_SCOPES: usize = 4096;
 
 /// Per-source-IP failed-credential accounting shared by the SOCKS5,
 /// HTTP proxy, and Admin surfaces (audit run-3 #1).
+///
+/// Failures are scoped (per credential username and per resolved tunnel), so
+/// a successful authentication for one tunnel/credential never clears
+/// failures recorded against a different protected tunnel. `is_blocked(ip)`
+/// is true when any scope of that IP is in its block window.
 ///
 /// Only attempts that actually present a credential are counted: an
 /// anonymous request (or a missing `Authorization` header) presents
 /// nothing to guess, so it neither counts nor is blocked. Callers
 /// check [`FailedAuthLimiter::is_blocked`] before verifying a
-/// presented credential, then record the outcome with
-/// [`FailedAuthLimiter::note_success`] /
-/// [`FailedAuthLimiter::note_failure`]. The lock is never held across
-/// an `.await`: every method is synchronous and short.
+/// presented credential, then record the outcome with the scoped
+/// note methods. The lock is never held across an `.await`: every method
+/// is synchronous and short.
 #[derive(Debug)]
 pub struct FailedAuthLimiter {
     max_failures: u32,
     window: Duration,
     block_duration: Duration,
-    state: Mutex<HashMap<IpAddr, FailedAuthState>>,
+    state: Mutex<HashMap<IpAddr, HashMap<String, FailedAuthState>>>,
 }
 
-/// Failure record for one source IP.
+/// Failure record for one (source IP, scope).
 #[derive(Debug, Clone, Copy)]
 struct FailedAuthState {
     failures: u32,
@@ -2689,60 +2707,71 @@ impl FailedAuthLimiter {
         }
     }
 
-    /// Whether `ip` is currently blocked. An expired block or window
-    /// clears the record, so the next failure starts a fresh window.
+    /// Whether any credential scope for `ip` is currently blocked. Expired
+    /// blocks/windows are pruned while checking.
     pub fn is_blocked(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
         let mut state = self.state.lock();
-        let Some(entry) = state.get_mut(&ip) else {
+        let Some(scopes) = state.get_mut(&ip) else {
             return false;
         };
-        match entry.blocked_until {
-            Some(until) if Instant::now() < until => true,
-            Some(_) => {
-                state.remove(&ip);
-                false
-            }
-            None => {
-                if entry.window_start.elapsed() >= self.window {
-                    state.remove(&ip);
+        let mut blocked = false;
+        scopes.retain(|_, entry| match entry.blocked_until {
+            Some(until) => {
+                if now < until {
+                    blocked = true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
+            None => entry.window_start + self.window > now,
+        });
+        if scopes.is_empty() {
+            state.remove(&ip);
         }
+        blocked
     }
 
-    /// A presented credential was accepted: the record for `ip` is
-    /// cleared, so one correct login recovers a mistyping operator
-    /// immediately instead of waiting out the window.
+    /// Legacy whole-IP clear (used by tests and non-scoped callers): clears
+    /// every failure record for `ip`.
     pub fn note_success(&self, ip: IpAddr) {
         self.state.lock().remove(&ip);
     }
 
-    /// A presented credential was rejected: count it, blocking `ip`
-    /// once the threshold is reached inside the window. An already
-    /// blocked IP keeps its original block — hammering during the
-    /// block does not extend it.
-    pub fn note_failure(&self, ip: IpAddr) {
-        let now = Instant::now();
+    /// Clear only the failure record for `ip` in `scope`, leaving failures
+    /// recorded against other tunnels/credentials untouched.
+    pub fn note_success_scoped(&self, ip: IpAddr, scope: &str) {
         let mut state = self.state.lock();
-        if state.len() > MAX_TRACKED_AUTH_IPS {
-            state.retain(|_, entry| {
-                entry
-                    .blocked_until
-                    .map_or(entry.window_start + self.window > now, |until| until > now)
-            });
-        }
-        let Some(entry) = state.get_mut(&ip) else {
-            state.insert(
-                ip,
-                FailedAuthState {
-                    failures: 1,
-                    window_start: now,
-                    blocked_until: None,
-                },
-            );
+        let Some(scopes) = state.get_mut(&ip) else {
             return;
         };
+        scopes.remove(scope);
+        if scopes.is_empty() {
+            state.remove(&ip);
+        }
+    }
+
+    /// Legacy whole-IP failure record (default scope), used by tests and
+    /// non-scoped callers.
+    pub fn note_failure(&self, ip: IpAddr) {
+        self.note_failure_scoped(ip, "default");
+    }
+
+    /// A presented credential was rejected: count it for `(ip, scope)`,
+    /// blocking that scope once the threshold is reached inside the window.
+    /// An already blocked record keeps its original block — hammering during
+    /// the block does not extend it.
+    pub fn note_failure_scoped(&self, ip: IpAddr, scope: &str) {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        self.prune_and_bound(&mut state, now);
+        let scopes = state.entry(ip).or_default();
+        let entry = scopes.entry(scope.to_string()).or_insert(FailedAuthState {
+            failures: 0,
+            window_start: now,
+            blocked_until: None,
+        });
         if let Some(until) = entry.blocked_until {
             if now < until {
                 return;
@@ -2762,9 +2791,7 @@ impl FailedAuthLimiter {
             entry.blocked_until = Some(now + self.block_duration);
         }
         let failures = entry.failures;
-        // Release the lock before logging: the record is final, and
-        // holding the guard through the log call would serialize
-        // every other source's attempt behind it.
+        // Release the lock before logging.
         drop(state);
         if newly_blocked {
             tracing::warn!(
@@ -2773,6 +2800,56 @@ impl FailedAuthLimiter {
             );
         }
     }
+
+    /// Drop expired records; if the total scope count is still at/above the
+    /// cap, evict the oldest record so the map stays bounded.
+    fn prune_and_bound(
+        &self,
+        state: &mut HashMap<IpAddr, HashMap<String, FailedAuthState>>,
+        now: Instant,
+    ) {
+        let mut total: usize = state.values().map(HashMap::len).sum();
+        if total >= MAX_TRACKED_AUTH_SCOPES {
+            state.retain(|_, scopes| {
+                scopes.retain(|_, entry| match entry.blocked_until {
+                    Some(until) => until > now,
+                    None => entry.window_start + self.window > now,
+                });
+                !scopes.is_empty()
+            });
+            total = state.values().map(HashMap::len).sum();
+        }
+        while total >= MAX_TRACKED_AUTH_SCOPES {
+            let oldest = state
+                .iter()
+                .flat_map(|(ip, scopes)| {
+                    scopes
+                        .iter()
+                        .map(move |(scope, entry)| (*ip, scope.clone(), entry.window_start))
+                })
+                .min_by_key(|(_, _, start)| *start);
+            let Some((ip, scope, _)) = oldest else {
+                break;
+            };
+            if let Some(scopes) = state.get_mut(&ip) {
+                scopes.remove(&scope);
+                if scopes.is_empty() {
+                    state.remove(&ip);
+                }
+            }
+            total = total.saturating_sub(1);
+        }
+    }
+}
+
+/// Scope key for an authentication-time (username/password) failure.
+pub(crate) fn auth_credential_scope(username: &str) -> String {
+    format!("user:{username}")
+}
+
+/// Scope key for a selection-time failure against a resolved tunnel.
+pub(crate) fn tunnel_auth_scope(tunnel_id: &str) -> String {
+    format!("tunnel:{tunnel_id}")
 }
 
 /// Process-wide failed-credential accounting shared by the SOCKS5,

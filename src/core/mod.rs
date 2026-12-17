@@ -694,7 +694,11 @@ impl TunnelManager {
         // pool) or a global bind change moves a live socket or a live
         // router credential: restart every listener.
         let shared_identity_changed = old_cfg.global.bind_address != new_cfg.global.bind_address
-            || old_cfg.shared_listeners != new_cfg.shared_listeners;
+            || old_cfg.shared_listeners != new_cfg.shared_listeners
+            // Shared listeners capture per-tunnel override passwords at
+            // start; a rotation/removal must restart them or the old
+            // password stays accepted.
+            || old_cfg.per_tunnel.overrides != new_cfg.per_tunnel.overrides;
         // Dedicated listeners are gated on `per_tunnel.enabled` and
         // capture their credential and ports at start; a flip or a
         // credential/port change restarts only the dedicated set.
@@ -1367,17 +1371,14 @@ impl TunnelManager {
 
         let should_reactivate = {
             let _act_lock = existing.activation_lock.lock().await;
-            let active_conns = existing.stats.active_conns.load(Ordering::SeqCst);
             let maybe_active = existing.active.write().take();
-            if active_conns == 0 {
-                if let Some(active) = maybe_active {
-                    active.device.suspend().await;
-                    active.close_netstack().await;
-                }
-            } else {
-                // Existing connections retain their Arc<ActiveTunnel> until completion;
-                // detaching it from `existing.active` ensures new connections boot with the new config.
-                drop(maybe_active);
+            // A rotated tunnel config must not leave the old device/netstack
+            // alive as an orphan reachable through existing UDP/TCP streams:
+            // suspend and close it even while connections are active, then
+            // boot the new config lazily on the next request.
+            if let Some(active) = maybe_active {
+                active.device.suspend().await;
+                active.close_netstack().await;
             }
             *existing.state.write() = TunnelState::Dormant;
             *existing.config.write() = t_cfg.clone();

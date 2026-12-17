@@ -2420,6 +2420,11 @@ fn test_is_forbidden_destination_ip_parity_and_ipv6_ranges() {
         "2001:0000:0102:0304:0000:0000:f5ff:fffe",
         "::ffff:100.64.0.1",
         "64:ff9b::100.64.0.1",
+        // IPv4-compatible ::a.b.c.d must follow the IPv4 policy.
+        "::127.0.0.1",
+        "::10.0.0.1",
+        "::169.254.169.254",
+        "::100.64.0.1",
     ];
     for s in forbidden {
         let ip: IpAddr = s.parse().unwrap();
@@ -6342,11 +6347,8 @@ async fn test_hedge_loser_apply_outcome_charges_only_deadline_miss() {
 
     let pool = Arc::new(PoolRouter::new(PoolStrategy::RoundRobin, true));
     let recording = Arc::new(RecordingRouter::new(pool));
-    let router_inner: Arc<RecordingRouter> = Arc::clone(&recording);
-    let router: Arc<dyn TunnelRouter> = router_inner;
     let forwarded_at = Instant::now();
     let ctx = HedgeLoserCtx {
-        router,
         primary_tunnel_id: "slow-1".to_string(),
         request_id: 7,
         primary_request_forwarded_at: forwarded_at,
@@ -6375,15 +6377,17 @@ async fn test_hedge_loser_apply_outcome_charges_only_deadline_miss() {
             .load(Ordering::Relaxed),
         3200
     );
+    // Destination-controlled hedge-loser observations must not charge
+    // shared tunnel health/EWMA (metrics/logs only).
     assert_eq!(
         metrics
             .blackhole_ejections_deadline_miss
             .load(Ordering::Relaxed),
-        1
+        0
     );
-    assert_eq!(recording.blackhole_count("slow-1"), 1);
-    assert_eq!(recording.transport_failure_count("slow-1"), 1);
-    assert_eq!(recording.rtt_samples_for("slow-1"), vec![3200]);
+    assert_eq!(recording.blackhole_count("slow-1"), 0);
+    assert_eq!(recording.transport_failure_count("slow-1"), 0);
+    assert!(recording.rtt_samples_for("slow-1").is_empty());
 }
 
 #[tokio::test]
@@ -6477,18 +6481,9 @@ async fn test_hedge_loser_late_response_no_penalty() {
     assert_eq!(metrics.both_legs_responded.load(Ordering::Relaxed), 1);
     assert_eq!(recording.blackhole_count("slow-1"), 0);
     assert_eq!(recording.transport_failure_count("slow-1"), 0);
-    let samples = recording.rtt_samples_for("slow-1");
-    assert_eq!(samples.len(), 1);
-    assert!(
-        samples[0] >= 2500,
-        "observed latency must cover the 3 s delay, got {} ms",
-        samples[0]
-    );
-    assert!(
-        samples[0] < 6000,
-        "observed latency must not wait out the deadline, got {} ms",
-        samples[0]
-    );
+    // Destination-controlled late response: metrics/logs only; it must
+    // not feed the shared tunnel EWMA.
+    assert!(recording.rtt_samples_for("slow-1").is_empty());
     assert_eq!(replay_budget_concurrent_for_tests(), 0);
 }
 
@@ -6581,7 +6576,7 @@ async fn test_hedge_loser_transport_failure_no_blackhole() {
     assert_eq!(metrics.true_rescues.load(Ordering::Relaxed), 0);
     assert_eq!(metrics.both_legs_responded.load(Ordering::Relaxed), 0);
     assert_eq!(recording.blackhole_count("dying-1"), 0);
-    assert_eq!(recording.transport_failure_count("dying-1"), 1);
+    assert_eq!(recording.transport_failure_count("dying-1"), 0);
     assert!(recording.rtt_samples_for("dying-1").is_empty());
     assert_eq!(replay_budget_concurrent_for_tests(), 0);
 }
@@ -7758,6 +7753,22 @@ fn test_failed_auth_limiter_window_expiry_resets_failures() {
     limiter.note_failure(ip);
     limiter.note_failure(ip);
     assert!(limiter.is_blocked(ip));
+}
+
+#[test]
+fn test_failed_auth_limiter_success_is_scoped() {
+    let limiter =
+        FailedAuthLimiter::with_limits(2, Duration::from_secs(60), Duration::from_secs(60));
+    let ip: IpAddr = "127.0.0.2".parse().unwrap();
+    limiter.note_failure_scoped(ip, "tunnel:b");
+    limiter.note_failure_scoped(ip, "tunnel:b");
+    assert!(limiter.is_blocked(ip));
+    // Success on another tunnel/credential must not clear B's failures.
+    limiter.note_success_scoped(ip, "tunnel:a");
+    assert!(limiter.is_blocked(ip));
+    // Success on the same scope clears its own record.
+    limiter.note_success_scoped(ip, "tunnel:b");
+    assert!(!limiter.is_blocked(ip));
 }
 
 #[test]

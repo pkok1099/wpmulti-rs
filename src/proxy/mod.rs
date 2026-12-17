@@ -17,14 +17,13 @@ use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use replay::{
-    BlackholeEjectionReason, HEDGE_LOSER_OBSERVE_DEADLINE, HedgeLoserCtx, MAX_CONCURRENT_REPLAYS,
-    PostSendReplayToken, RACE_PRIMARY, RACE_SECONDARY_FAILED, REPLAY_BUCKET_CAPACITY,
-    RaceReaderArgs, RaceReaderDone, ReplayAdmission, ReplayBudgetSnapshot, ReplayDialCtx,
-    ReplayDialOutcome, ReplaySlotGuard, ReplaySource, SILENCE_REPLAY_DELAY, SafeGetParse,
-    SecondaryLeg, SilencePhase, SilenceReplay, SuppressReason, UpstreamRaceReader,
-    dial_secondary_leg, next_replay_request_id, parse_safe_http_get_header,
-    replay_budget_note_primary_request, replay_budget_snapshot, replay_budget_try_start,
-    replay_metrics, spawn_hedge_loser_observer,
+    HEDGE_LOSER_OBSERVE_DEADLINE, HedgeLoserCtx, MAX_CONCURRENT_REPLAYS, PostSendReplayToken,
+    RACE_PRIMARY, RACE_SECONDARY_FAILED, REPLAY_BUCKET_CAPACITY, RaceReaderArgs, RaceReaderDone,
+    ReplayAdmission, ReplayBudgetSnapshot, ReplayDialCtx, ReplayDialOutcome, ReplaySlotGuard,
+    ReplaySource, SILENCE_REPLAY_DELAY, SafeGetParse, SecondaryLeg, SilencePhase, SilenceReplay,
+    SuppressReason, UpstreamRaceReader, dial_secondary_leg, next_replay_request_id,
+    parse_safe_http_get_header, replay_budget_note_primary_request, replay_budget_snapshot,
+    replay_budget_try_start, replay_metrics, spawn_hedge_loser_observer,
 };
 
 pub use http::{
@@ -519,9 +518,9 @@ impl RetryCopy {
         secondary_request_sent_at: Option<Instant>,
         secondary_first_response_at: Instant,
     ) -> bool {
-        let Some(router) = self.dial_ctx.as_ref().map(|ctx| Arc::clone(&ctx.router)) else {
+        if self.dial_ctx.is_none() {
             return false;
-        };
+        }
         let Some(tunnel_id) = primary_tunnel_id else {
             return false;
         };
@@ -534,7 +533,6 @@ impl RetryCopy {
             .unwrap_or_else(|| Instant::now() + HEDGE_LOSER_OBSERVE_DEADLINE);
         spawn_hedge_loser_observer(
             HedgeLoserCtx {
-                router,
                 primary_tunnel_id: tunnel_id,
                 request_id: self.request_id,
                 primary_request_forwarded_at: forwarded_at,
@@ -1361,15 +1359,9 @@ impl RetryCopy {
             reason = self.retry_reason,
             "CONNECT session retried"
         );
-        // The rescue worked, so the failed tunnel will not be
-        // reported by the session end: record its blackhole now,
-        // while `tunnel_id` still names it. (A retry that fails
-        // leaves `tunnel_id` on the failed tunnel, so the handler
-        // records it once at the session end instead — never both.)
-        if let Some(failed) = tunnel_id.as_deref() {
-            ctx.router.record_tunnel_blackhole(failed);
-            replay_metrics().inc_blackhole_ejection(BlackholeEjectionReason::ZeroResponseRetry);
-        }
+        // Do not charge the failed tunnel's shared health from a
+        // client-chosen silent target: keep this rescue in logs/metrics
+        // only (the old tunnel is still reported by the session-end log).
         *tunnel_id = new_id;
         Some(stream)
     }

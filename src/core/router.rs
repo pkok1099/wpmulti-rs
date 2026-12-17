@@ -488,6 +488,7 @@ impl MultiTenantRouter {
     pub(crate) fn select_p2c(&self, allowed: Option<&[String]>) -> io::Result<String> {
         let now_secs = now_unix_secs();
         let best: Option<(f64, String)> = if let Some(id) = self.warm_list.pick()
+            && allowed.is_none_or(|ids| ids.iter().any(|a| a == &id))
             && self.try_claim_candidate(&id)
         {
             Some((self.score_of(&id, now_secs), id))
@@ -839,6 +840,38 @@ fn resolve_selector(
     }
 }
 
+/// The authoritative per-tunnel credential check rejected `target_id`:
+/// charge the source IP's record for this tunnel only.
+fn note_selection_auth_failure(
+    peer_ip: Option<IpAddr>,
+    credentials: Option<(&str, &str)>,
+    target_id: &str,
+) {
+    let (Some(ip), Some(_)) = (peer_ip, credentials) else {
+        return;
+    };
+    SHARED_FAILED_AUTH_LIMITER
+        .note_failure_scoped(ip, &crate::proxy::router::tunnel_auth_scope(target_id));
+}
+
+/// The authoritative per-tunnel credential check passed for `target_id`:
+/// clear only this tunnel's failure record and the presented username's
+/// auth-time record. Failures recorded against another tunnel/username must
+/// not be wiped by this success.
+fn note_selection_auth_success(
+    peer_ip: Option<IpAddr>,
+    credentials: Option<(&str, &str)>,
+    target_id: &str,
+) {
+    let (Some(ip), Some((username, _))) = (peer_ip, credentials) else {
+        return;
+    };
+    SHARED_FAILED_AUTH_LIMITER
+        .note_success_scoped(ip, &crate::proxy::router::tunnel_auth_scope(target_id));
+    SHARED_FAILED_AUTH_LIMITER
+        .note_success_scoped(ip, &crate::proxy::router::auth_credential_scope(username));
+}
+
 impl TunnelRouter for MultiTenantRouter {
     fn authenticate(
         &self,
@@ -935,9 +968,7 @@ impl TunnelRouter for MultiTenantRouter {
                     // Only a presented credential is a guess; `None` keeps
                     // the limiter's "anonymous requests are not counted"
                     // rule.
-                    if let (Some(ip), Some(_)) = (peer_ip, credentials) {
-                        SHARED_FAILED_AUTH_LIMITER.note_failure(ip);
-                    }
+                    note_selection_auth_failure(peer_ip, credentials, &target_id);
                     // The trial slot was claimed during selection
                     // (`resolve_selector`); this path returns before any
                     // `GuardedTunnelTarget` exists, so release the slot
@@ -957,15 +988,7 @@ impl TunnelRouter for MultiTenantRouter {
                     ));
                 }
 
-                if let (Some(ip), Some(_)) = (peer_ip, credentials) {
-                    // The authoritative check passed, so this is the verdict a
-                    // correct password earns: clear the source's record here,
-                    // because the provisional auth-time success deliberately
-                    // does not (see `defers_credential_check`). Without it a
-                    // peer behind NAT could never recover from five failures
-                    // accumulated by other clients on the same address.
-                    SHARED_FAILED_AUTH_LIMITER.note_success(ip);
-                }
+                note_selection_auth_success(peer_ip, credentials, &target_id);
 
                 match self.lifecycle.get_or_activate(&target_id).await {
                     Ok((active_tunnel, guard)) => {

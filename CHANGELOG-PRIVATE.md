@@ -167,3 +167,47 @@ MB/s, daemon CPU 0.66-0.70 core. docs/perf-optimization-2026-12-16.md updated
   github.com:pkok1099/wpmulti-rs with author pkok1099 <onlasdan@duck.com>;
   branch is based on origin/main (6c26b04) with commits for the local snapshot
   sync and the optimizations. main untouched.
+
+## 2026-12-18 — Security audit run-1 remediation (all 10 high findings + related mediums)
+
+Audit report: `/root/security-audit-skill/wpmulti-rs/run-1/FINAL-REPORT.md`
+(commit `08a02f2`). Fixed:
+
+- **#1 override revocation**: `POST /config` now replaces the
+  `per_tunnel.overrides` map as a whole (like arrays), so removing an entry
+  revokes its password in live config and on disk; omitted secret fields in a
+  replaced listener/override object keep the previous value while explicit
+  `null`/empty clears it (#11).
+- **#2 stale listener credentials**: shared listeners restart when
+  `per_tunnel.overrides` changes (`reconcile_listeners_after_apply`).
+- **#3 reload orphan**: `reload_existing_tunnel` always suspends and closes the
+  old `ActiveTunnel` on a changed tunnel config, even with active connections;
+  no old UDP/TCP session survives rotation/deletion.
+- **#4 pool restriction**: warm-list P2C candidate must be in `allowed_tunnels`.
+- **#5/#6/#7/#37/#41**: failed-auth limiter state is scoped per credential
+  (`user:<username>`) and per resolved tunnel (`tunnel:<id>`); success clears
+  only its own scope. Global `is_blocked(ip)` still blocks when any scope is
+  blocked. The tracked-scope map is capped and evicted (#38).
+- **#8/#33/#36/#44**: destination-controlled silence/close (hedge-loser
+  observer, zero-response proxy sessions, retry) no longer charges shared
+  tunnel health/EWMA/blackhole breaker; metrics and logs are still emitted.
+- **#9**: release workflow has a `source-gate` job requiring the tag commit to
+  be an ancestor of `origin/main` and to have a successful `ci.yml` run before
+  publication; top-level `permissions: contents: read` and
+  `persist-credentials: false` on build checkouts (#46).
+- **#10/#25**: IPv4-compatible IPv6 (`::a.b.c.d`, `::/96`) destinations follow
+  the IPv4 forbidden policy; loopback guard rejects embedded IPv4 loopback.
+- **#12/#48**: Admin Unix socket is bound in a fresh 0700 staging directory,
+  chmodded 0600 there, then renamed into place (no world-accessible window).
+- **#13/#14**: discovered config (CWD and XDG/HOME) is opened with `O_NONBLOCK`,
+  checked with `fstat` for regular file/size <= 1 MiB, owner-checked, and read
+  from the same fd with a bounded read.
+- Added regression tests for override removal/null clearing, scoped auth
+  limiter, IPv4-compatible IPv6 filtering, and updated P2C/hedge tests for the
+  new semantics.
+
+Not changed in this pass: remaining medium/low findings (e.g. per-tunnel DNS
+front-cache sharing — explicitly reversed by the operator earlier and kept;
+DoH plaintext fallback paths; chunked-body limits; UDP destination tracking
+cap; TUN/VPN lifecycle items; low-severity races). They remain tracked in the
+audit report.

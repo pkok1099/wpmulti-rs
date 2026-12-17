@@ -12,7 +12,6 @@ use std::time::Duration;
 use base64::Engine;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::proxy::replay::{BlackholeEjectionReason, replay_metrics};
 use crate::proxy::router::{
     DynStream, RouterConnectError, SHARED_FAILED_AUTH_LIMITER, TargetAddr, TunnelRouter,
     TunnelSelector, connect_via_router_for_peer, is_forbidden_destination_ip,
@@ -409,7 +408,9 @@ async fn authenticate_http_client<S: AsyncRead + AsyncWrite + Unpin>(
         if let Some(ip) = peer_ip
             && presented
         {
-            SHARED_FAILED_AUTH_LIMITER.note_failure(ip);
+            let username = cred_refs.map_or("", |(u, _)| u);
+            SHARED_FAILED_AUTH_LIMITER
+                .note_failure_scoped(ip, &crate::proxy::router::auth_credential_scope(username));
         }
         let resp = "HTTP/1.1 407 Proxy Authentication Required\r\n\
                     Proxy-Authenticate: Basic realm=\"wpmulti\"\r\n\
@@ -423,7 +424,9 @@ async fn authenticate_http_client<S: AsyncRead + AsyncWrite + Unpin>(
         && presented
         && !router.defers_credential_check(&selector)
     {
-        SHARED_FAILED_AUTH_LIMITER.note_success(ip);
+        let username = cred_refs.map_or("", |(u, _)| u);
+        SHARED_FAILED_AUTH_LIMITER
+            .note_success_scoped(ip, &crate::proxy::router::auth_credential_scope(username));
     }
     Ok(Some(selector))
 }
@@ -615,20 +618,10 @@ async fn handle_http_connect<S: AsyncRead + AsyncWrite + Unpin>(
         tunnel_id.as_deref(),
         &outcome,
     );
-    // A blackhole session (request sent, zero response bytes) is a
-    // failure of the serving tunnel, not of the target: charge it
-    // to the tunnel so the breaker, the EWMA score, and the warm
-    // list all learn from it. The retry already recorded the first
-    // tunnel when it rescued the session, and `tunnel_id` now names
-    // the tunnel that ultimately served it, so each blackhole is
-    // recorded exactly once.
-    if let Ok((client_bytes, 0)) = &outcome.result
-        && *client_bytes > 0
-        && let Some(id) = tunnel_id.as_deref()
-    {
-        router.record_tunnel_blackhole(id);
-        replay_metrics().inc_blackhole_ejection(BlackholeEjectionReason::SessionEnd);
-    }
+    // Zero response bytes from a client-chosen target are destination-
+    // controlled: do not charge the tunnel's shared health here (a client
+    // could otherwise poison any tunnel by naming a silent target). Tunnel
+    // health is learned from active probes and guarded replay paths.
     outcome.result?;
 
     Ok(())

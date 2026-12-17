@@ -4884,7 +4884,7 @@ async fn p2c_halfopen_setup(
 async fn test_p2c_loser_from_random_draw_releases_halfopen_slot() {
     let (registry, router, lifecycle) = p2c_halfopen_setup(true, false).await;
     let picked = router
-        .select_p2c(Some(&["t2".to_string()]))
+        .select_p2c(Some(&["t1".to_string(), "t2".to_string()]))
         .expect("selection must succeed with two HalfOpen tunnels");
     assert_eq!(picked, "t1", "fresh warm-list tunnel must win");
     let t1 = registry.get("t1").unwrap();

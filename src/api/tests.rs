@@ -722,6 +722,97 @@ async fn test_config_endpoint_redacts_and_preserves_secrets() {
 }
 
 #[tokio::test]
+async fn test_post_config_removes_override_entry_and_clears_empty_or_null_secret() {
+    use crate::config::TunnelPortOverride;
+    use crate::config::{
+        AuthMode, ListenerType, PoolStrategy, SharedListenerSettings, TunnelPoolSelection,
+    };
+
+    let mut cfg = MainConfig::default();
+    cfg.per_tunnel.enabled = false;
+    cfg.shared_listeners.push(SharedListenerSettings {
+        name: "socks-shared".to_string(),
+        listener_type: ListenerType::Socks5,
+        bind: "127.0.0.1:1080".parse().expect("bind"),
+        auth_mode: AuthMode::PerTunnel,
+        global_password: Some("proxy-pass".to_string()),
+        default_strategy: PoolStrategy::RoundRobin,
+        allow_anonymous: true,
+        pool: TunnelPoolSelection::All,
+        ip_mode: None,
+    });
+    for (id, pass) in [("wg-1", "old1"), ("wg-2", "old2")] {
+        cfg.per_tunnel.overrides.insert(
+            id.to_string(),
+            TunnelPortOverride {
+                socks5_port: None,
+                http_port: None,
+                password: Some(pass.to_string()),
+            },
+        );
+    }
+    let manager = Arc::new(
+        TunnelManager::new(
+            cfg,
+            vec![
+                make_test_tunnel_config("wg-1", "198.51.100.1:51820"),
+                make_test_tunnel_config("wg-2", "198.51.100.2:51820"),
+            ],
+        )
+        .unwrap(),
+    );
+
+    let get_req = HttpRequest {
+        method: "GET".to_string(),
+        path: "/config".to_string(),
+        query: None,
+        headers: HashMap::new(),
+        body: Vec::new(),
+    };
+    let resp_get = handle_admin_request(&get_req, &manager, 10).await;
+    assert_eq!(resp_get.status, 200);
+    let mut payload: serde_json::Value = serde_json::from_slice(&resp_get.body).unwrap();
+    // Remove the wg-1 override entry entirely, clear wg-2 with an explicit
+    // null, and clear the listener password with an explicit null.
+    payload["per_tunnel"]["overrides"]
+        .as_object_mut()
+        .unwrap()
+        .remove("wg-1");
+    payload["per_tunnel"]["overrides"]["wg-2"]["password"] = serde_json::Value::Null;
+    payload["shared_listener"][0]["global_password"] = serde_json::Value::Null;
+    let post_req = HttpRequest {
+        method: "POST".to_string(),
+        path: "/config".to_string(),
+        query: None,
+        headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
+        body: serde_json::to_vec(&payload).unwrap(),
+    };
+    let resp_post = handle_admin_request(&post_req, &manager, 10).await;
+    assert_eq!(
+        resp_post.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&resp_post.body)
+    );
+
+    let snap = manager.config_snapshot();
+    assert!(!snap.per_tunnel.overrides.contains_key("wg-1"));
+    assert_eq!(
+        snap.per_tunnel
+            .overrides
+            .get("wg-2")
+            .and_then(|o| o.password.as_deref()),
+        None
+    );
+    assert_eq!(
+        snap.shared_listeners
+            .first()
+            .and_then(|l| l.global_password.as_deref()),
+        None
+    );
+}
+
+#[tokio::test]
 async fn test_post_config_rejects_config_dir_change() {
     // A remote config update that changes config_dir used to be
     // silently discarded while the API answered {"status":"updated"}.

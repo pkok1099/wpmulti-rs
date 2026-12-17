@@ -569,6 +569,10 @@ impl ReplayMetrics {
             .fetch_add(ms, Ordering::Relaxed);
     }
 
+    #[allow(
+        dead_code,
+        reason = "metric accessor kept for existing dashboards/tests; health charges were removed from destination-controlled paths"
+    )]
     pub(crate) fn inc_blackhole_ejection(&self, reason: BlackholeEjectionReason) {
         let counter = match reason {
             BlackholeEjectionReason::DeadlineMiss => &self.blackhole_ejections_deadline_miss,
@@ -1882,7 +1886,6 @@ pub(crate) enum HedgeLoserOutcome {
 /// call stays under the argument limit. The primary stream itself
 /// travels separately (it is moved into the spawned task).
 pub(crate) struct HedgeLoserCtx {
-    pub(crate) router: Arc<dyn TunnelRouter>,
     pub(crate) primary_tunnel_id: String,
     /// The session the loser belongs to, so the observer verdict
     /// joins the same request's trigger and race records.
@@ -1928,30 +1931,27 @@ pub(crate) fn apply_hedge_loser_outcome(ctx: &HedgeLoserCtx, outcome: &HedgeLose
             // treating it as dead.
             let latency = first_byte_at.saturating_duration_since(ctx.primary_request_forwarded_at);
             let latency_ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
-            ctx.router
-                .record_tunnel_rtt(&ctx.primary_tunnel_id, latency_ms);
+            // Destination-controlled timing: record metrics/logs only, do
+            // not feed shared tunnel health/EWMA from the hedge-loser path
+            // (a malicious destination can answer slowly to poison it).
             metrics.inc_late_response();
             metrics.add_primary_response_latency_ms(latency_ms);
             metrics.inc_both_legs_responded();
             latency.as_millis()
         }
         HedgeLoserOutcome::TransportFailure => {
-            // The connection died loudly: charge the transport
-            // failure (breaker + RTT failure), not the blackhole
-            // penalty — a dead connection is not a silent tunnel,
-            // and it stays on the warm list.
-            ctx.router
-                .record_tunnel_transport_failure(&ctx.primary_tunnel_id);
+            // The close/reset is destination-controlled (the target can
+            // close the connection): metrics/logs only, no breaker/RTT/
+            // warm-list charge on shared tunnel health.
             metrics.inc_transport_failure();
             0
         }
         HedgeLoserOutcome::DeadlineMiss => {
-            // Silent until the deadline: the blackhole penalty, as
-            // a proven blackhole — breaker, EWMA, warm-list removal.
-            ctx.router.record_tunnel_blackhole(&ctx.primary_tunnel_id);
+            // Silence is destination-controlled too (a slow target looks
+            // like a silent tunnel): count the rescue in metrics/logs only;
+            // no blackhole charge on shared tunnel health.
             metrics.inc_deadline_miss();
             metrics.inc_true_rescue();
-            metrics.inc_blackhole_ejection(BlackholeEjectionReason::DeadlineMiss);
             0
         }
     };

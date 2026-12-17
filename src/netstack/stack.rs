@@ -373,9 +373,30 @@ fn select_local_ip(
 pub(crate) fn reject_loopback_dst(dst: SocketAddr) -> io::Result<()> {
     let loopback = match dst.ip() {
         IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map_or_else(|| v6.is_loopback(), |v4| v4.is_loopback()),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                true
+            } else if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback()
+            } else {
+                // IPv4-compatible ::a.b.c.d (::/96): treat an embedded
+                // loopback IPv4 as loopback too.
+                let segs = v6.segments();
+                segs[0] == 0
+                    && segs[1] == 0
+                    && segs[2] == 0
+                    && segs[3] == 0
+                    && segs[4] == 0
+                    && segs[5] == 0
+                    && Ipv4Addr::new(
+                        v6.octets()[12],
+                        v6.octets()[13],
+                        v6.octets()[14],
+                        v6.octets()[15],
+                    )
+                    .is_loopback()
+            }
+        }
     };
     if loopback {
         return Err(io::Error::new(

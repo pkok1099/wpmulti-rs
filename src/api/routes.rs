@@ -593,7 +593,25 @@ async fn handle_post_config(body: &[u8], manager: &Arc<TunnelManager>) -> HttpRe
         }
         patch.insert("shared_listener".to_string(), listeners);
     }
+    // Omitted secret fields inside replaced lists/maps keep the previous
+    // value; an explicit null or empty string clears it. Deletion of a
+    // per_tunnel.overrides entry is achieved by omitting the entry from the
+    // supplied map (the map is replaced as a whole below, not deep-merged).
+    prepare_patch_secret_fields(&mut patch, &existing);
+    let overrides_patch = patch
+        .get("per_tunnel")
+        .and_then(|pt| pt.get("overrides"))
+        .cloned();
     merge_config_json(&mut merged, &patch);
+    if let Some(overrides) = overrides_patch
+        && let Some(pt) = merged
+            .get_mut("per_tunnel")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        // Replace the map as a whole so a removed entry (revoked override
+        // password) cannot survive the deep merge of object keys.
+        pt.insert("overrides".to_string(), overrides);
+    }
     let mut new_cfg = match serde_json::from_value::<crate::config::MainConfig>(merged) {
         Ok(cfg) => cfg,
         Err(e) => return HttpResponse::bad_request(&format!("Invalid JSON config: {e}")),
@@ -627,6 +645,64 @@ async fn handle_post_config(body: &[u8], manager: &Arc<TunnelManager>) -> HttpRe
         Err(e) => {
             tracing::error!("Admin API POST /config failed: {}", e);
             HttpResponse::internal_error("Failed to save configuration")
+        }
+    }
+}
+
+/// For objects inside replaced lists/maps (`shared_listener` array,
+/// `per_tunnel.overrides` map), a missing secret key means "keep the
+/// previous secret"; an explicit null or empty value means "clear".
+/// Filling omitted keys from `existing` here preserves that distinction;
+/// `preserve_config_secrets` later resolves redaction placeholders.
+fn prepare_patch_secret_fields(
+    patch: &mut serde_json::Map<String, serde_json::Value>,
+    existing: &crate::config::MainConfig,
+) {
+    if let Some(serde_json::Value::Array(listeners)) = patch.get_mut("shared_listener") {
+        for item in listeners {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            if obj.contains_key("global_password") {
+                continue;
+            }
+            let Some(prev) = obj
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|name| existing.shared_listeners.iter().find(|l| l.name == name))
+            else {
+                continue;
+            };
+            if let Some(secret) = &prev.global_password {
+                obj.insert(
+                    "global_password".to_string(),
+                    serde_json::Value::String(secret.clone()),
+                );
+            }
+        }
+    }
+    if let Some(serde_json::Value::Object(overrides)) = patch
+        .get_mut("per_tunnel")
+        .and_then(|pt| pt.get_mut("overrides"))
+    {
+        for (id, entry) in overrides {
+            let Some(obj) = entry.as_object_mut() else {
+                continue;
+            };
+            if obj.contains_key("password") {
+                continue;
+            }
+            if let Some(secret) = existing
+                .per_tunnel
+                .overrides
+                .get(id)
+                .and_then(|prev| prev.password.as_ref())
+            {
+                obj.insert(
+                    "password".to_string(),
+                    serde_json::Value::String(secret.clone()),
+                );
+            }
         }
     }
 }
@@ -677,7 +753,12 @@ fn redact_config_secrets(mut cfg: crate::config::MainConfig) -> crate::config::M
 }
 
 fn should_preserve_secret(incoming: Option<&str>) -> bool {
-    incoming.is_none_or(crate::config::is_redacted_secret_placeholder)
+    // Only a non-empty redaction placeholder means "keep": an explicit
+    // null or empty password clears the credential.
+    incoming.is_some_and(|value| {
+        let trimmed = value.trim();
+        !trimmed.is_empty() && crate::config::is_redacted_secret_placeholder(trimmed)
+    })
 }
 
 fn find_matching_listener<'a>(
@@ -707,13 +788,24 @@ fn preserve_config_secrets(
         .config_dir
         .clone_from(&existing.global.config_dir);
     for l in &mut new_cfg.shared_listeners {
-        if should_preserve_secret(l.global_password.as_deref()) {
+        let empty = l
+            .global_password
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty());
+        if empty {
+            l.global_password = None;
+        }
+        if !empty && should_preserve_secret(l.global_password.as_deref()) {
             l.global_password = find_matching_listener(l, &existing.shared_listeners)
                 .and_then(|prev| prev.global_password.clone());
         }
     }
     for (k, o) in &mut new_cfg.per_tunnel.overrides {
-        if should_preserve_secret(o.password.as_deref()) {
+        let empty = o.password.as_deref().is_some_and(|p| p.trim().is_empty());
+        if empty {
+            o.password = None;
+        }
+        if !empty && should_preserve_secret(o.password.as_deref()) {
             o.password = existing
                 .per_tunnel
                 .overrides

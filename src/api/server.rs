@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 
@@ -214,38 +214,72 @@ async fn bind_admin_unix_socket(path: &Path) -> Result<UnixListener, std::io::Er
             )
         })?;
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!(
-                    "failed to create Admin socket directory {}: {e}",
-                    parent.display()
-                ),
-            )
-        })?;
-    }
-    let listener = UnixListener::bind(path).map_err(|e| {
+    let parent_dir: &Path = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    tokio::fs::create_dir_all(parent_dir).await.map_err(|e| {
         std::io::Error::new(
             e.kind(),
-            format!("failed to bind Admin socket {}: {e}", path.display()),
+            format!(
+                "failed to create Admin socket directory {}: {e}",
+                parent_dir.display()
+            ),
         )
     })?;
-    // Owner-only: the socket file's mode is the authentication for
-    // local clients, so it must not be group- or world-accessible.
-    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .await
-        .map_err(|e| {
-            std::io::Error::new(
+    // Bind inside a fresh owner-only (0700) staging directory, chmod the
+    // socket to 0600 there, then move it into place. Binding the final path
+    // directly and chmodding afterwards left a window where the socket was
+    // reachable by other local users (audit run-1, admin socket mode race).
+    let staging = parent_dir.join(format!(
+        ".wpmulti-admin-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&staging).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "failed to create Admin socket staging directory {}: {e}",
+                staging.display()
+            ),
+        )
+    })?;
+    let _ = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700));
+    let staged_socket = staging.join("admin.sock");
+    let listener = match UnixListener::bind(&staged_socket) {
+        Ok(listener) => listener,
+        Err(e) => {
+            let _ = std::fs::remove_dir(&staging);
+            return Err(std::io::Error::new(
                 e.kind(),
-                format!(
-                    "failed to set Admin socket permissions {}: {e}",
-                    path.display()
-                ),
-            )
-        })?;
+                format!("failed to bind Admin socket {}: {e}", path.display()),
+            ));
+        }
+    };
+    if let Err(e) = std::fs::set_permissions(&staged_socket, std::fs::Permissions::from_mode(0o600))
+    {
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(std::io::Error::new(
+            e.kind(),
+            format!(
+                "failed to set Admin socket permissions {}: {e}",
+                path.display()
+            ),
+        ));
+    }
+    if let Err(e) = std::fs::rename(&staged_socket, path) {
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(std::io::Error::new(
+            e.kind(),
+            format!("failed to move Admin socket to {}: {e}", path.display()),
+        ));
+    }
+    let _ = std::fs::remove_dir(&staging);
     Ok(listener)
 }
 

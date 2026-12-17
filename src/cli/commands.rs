@@ -200,35 +200,64 @@ impl DiscoveredConfig {
 #[cfg(unix)]
 fn read_local_config_bound(path: &Path) -> Option<String> {
     use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    let mut file = match fs::File::open(path) {
+    /// Large enough for any real wpmulti.toml, small enough that a
+    /// planted huge file cannot exhaust memory; explicit `-c` is unbounded
+    /// by policy.
+    const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+    // O_NONBLOCK: opening a FIFO/device path cannot block the privileged
+    // startup before the regular-file check below runs.
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
         Ok(file) => file,
         Err(e) => {
             tracing::warn!(
-                "Ignoring wpmulti.toml in working directory '{}': cannot open it: {e}",
+                "Ignoring discovered config '{}': cannot open it: {e}",
                 path.display()
             );
             return None;
         }
     };
     // `File::metadata` is `fstat` on the opened fd: bound to the inode
-    // above, not to the pathname.
-    let file_uid = match file.metadata() {
-        Ok(meta) => meta.uid(),
+    // above, not to the pathname. Reject FIFOs, devices, directories and
+    // oversized files before reading.
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
         Err(e) => {
             tracing::warn!(
-                "Ignoring wpmulti.toml in working directory '{}': cannot stat it: {e}",
+                "Ignoring discovered config '{}': cannot stat it: {e}",
                 path.display()
             );
             return None;
         }
     };
+    if !meta.is_file() {
+        tracing::warn!(
+            "Ignoring discovered config '{}': not a regular file",
+            path.display()
+        );
+        return None;
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        tracing::warn!(
+            "Ignoring discovered config '{}': too large ({} bytes > {})",
+            path.display(),
+            meta.len(),
+            MAX_CONFIG_BYTES
+        );
+        return None;
+    }
+    let file_uid = meta.uid();
     match process_uid() {
         Some(uid) if config_file_owner_trusted(file_uid, uid) => {}
         Some(uid) => {
             tracing::warn!(
-                "Ignoring wpmulti.toml in working directory '{}': owned by uid {} (process uid {}); pass -c <file> to use it explicitly",
+                "Ignoring discovered config '{}': owned by uid {} (process uid {}); pass -c <file> to use it explicitly",
                 path.display(),
                 file_uid,
                 uid
@@ -237,17 +266,26 @@ fn read_local_config_bound(path: &Path) -> Option<String> {
         }
         None => {
             tracing::warn!(
-                "Ignoring wpmulti.toml in working directory '{}': cannot determine process uid; pass -c <file> to use it explicitly",
+                "Ignoring discovered config '{}': cannot determine process uid; pass -c <file> to use it explicitly",
                 path.display()
             );
             return None;
         }
     }
     let mut content = String::new();
-    if let Err(e) = file.read_to_string(&mut content) {
+    let mut limited = (&mut file).take(MAX_CONFIG_BYTES + 1);
+    if let Err(e) = limited.read_to_string(&mut content) {
         tracing::warn!(
-            "Ignoring wpmulti.toml in working directory '{}': cannot read it: {e}",
+            "Ignoring discovered config '{}': cannot read it: {e}",
             path.display()
+        );
+        return None;
+    }
+    if content.len() as u64 > MAX_CONFIG_BYTES {
+        tracing::warn!(
+            "Ignoring discovered config '{}': too large (grew past {})",
+            path.display(),
+            MAX_CONFIG_BYTES
         );
         return None;
     }
@@ -312,12 +350,15 @@ pub(crate) fn discover_default_config_in(
     if let Some(local) = discover_local_config_in(cwd) {
         return Some(local);
     }
-    user_config_file(xdg_config_home, home)
-        .filter(|path| path.exists())
-        .map(|path| DiscoveredConfig {
-            path,
-            content: None,
-        })
+    let path = user_config_file(xdg_config_home, home)?;
+    // Apply the same owner/type/size validation and fd-bound read as for
+    // the CWD config: an unprivileged user who can write the XDG/HOME path
+    // must not control a root-run daemon.
+    #[cfg(unix)]
+    let content = Some(read_local_config_bound(&path)?);
+    #[cfg(not(unix))]
+    let content: Option<String> = None;
+    Some(DiscoveredConfig { path, content })
 }
 
 /// Default Admin API Unix socket path when `[admin] socket` is not set:
