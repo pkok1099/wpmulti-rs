@@ -20,10 +20,12 @@
 //! one-shot. There is no config surface for this: the mechanism is
 //! always on for CONNECT sessions with a retry context.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
-use std::sync::Arc;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -67,6 +69,24 @@ const REPLAY_BUCKET_REFILL_REQUESTS: u32 = 100;
 /// Most post-send replays live at once: a second load control on top
 /// of the bucket, so a burst of blackholes cannot fan out.
 pub(crate) const MAX_CONCURRENT_REPLAYS: u32 = 4;
+
+/// Fair-share sub-caps per source IP (audit run-1 #65): one principal
+/// cannot spend the whole shared token bucket or pin every replay
+/// concurrency slot. The global caps still bound total load.
+pub(crate) const REPLAY_BUCKET_PER_SOURCE_CAPACITY: u32 = 2;
+
+/// At most one silence replay per source IP may be live at a time.
+pub(crate) const MAX_CONCURRENT_REPLAYS_PER_SOURCE: u32 = 1;
+
+/// Bound on tracked per-source budget entries: an IP spray cannot grow
+/// the map without limit; idle entries are evicted for new sources.
+const MAX_TRACKED_REPLAY_SOURCES: usize = 1024;
+
+/// Fixed maximum duration of the Racing phase (audit run-1 #65). The
+/// replay slot is released after this long even when both legs stay
+/// silent; the timer is never reset by client traffic, so keepalives
+/// cannot extend it.
+pub(crate) const RACING_MAX_DURATION: Duration = Duration::from_secs(5);
 
 /// Which mechanism claimed the session's one post-send replay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,26 +212,59 @@ impl PostSendReplayToken {
             .compare_exchange(0, source.code(), Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
     }
+
+    /// Release a claim made for `source`: admission failed after the
+    /// claim, so the session's one post-send replay is free again
+    /// (fix5 may still use it later in the session).
+    pub(crate) fn release(&self, source: ReplaySource) {
+        let _ =
+            self.claimed_by
+                .compare_exchange(source.code(), 0, Ordering::AcqRel, Ordering::Relaxed);
+    }
 }
 
-/// Global load control for silence replays: a token bucket (capacity
-/// [`REPLAY_BUCKET_CAPACITY`], one token per
-/// [`REPLAY_BUCKET_REFILL_REQUESTS`] primary requests) plus a cap on
-/// simultaneously live replays. The per-request token is the
-/// correctness control; this bucket is only a load control, and only
-/// the silence replay draws from it — fix5 keeps its own (one per
-/// session) limit. Held only for brief synchronous updates, never
-/// across an await.
-struct ReplayBudget {
+/// Per-source share of the replay budget (audit run-1 #65). Refilled
+/// by that source's own primary requests, capped independently of the
+/// global bucket so one principal cannot spend every token.
+#[derive(Clone, Copy, Debug)]
+struct SourceReplayBudget {
     tokens: u32,
     requests_since_refill: u32,
     concurrent: u32,
 }
 
-static REPLAY_BUDGET: Mutex<ReplayBudget> = Mutex::new(ReplayBudget {
-    tokens: REPLAY_BUCKET_CAPACITY,
-    requests_since_refill: 0,
-    concurrent: 0,
+impl SourceReplayBudget {
+    const fn new() -> Self {
+        Self {
+            tokens: REPLAY_BUCKET_PER_SOURCE_CAPACITY,
+            requests_since_refill: 0,
+            concurrent: 0,
+        }
+    }
+}
+
+/// Global load control for silence replays: a token bucket (capacity
+/// [`REPLAY_BUCKET_CAPACITY`], one token per
+/// [`REPLAY_BUCKET_REFILL_REQUESTS`] primary requests) plus a cap on
+/// simultaneously live replays, both with per-source sub-caps. The
+/// per-request token is the correctness control; this bucket is only a
+/// load control, and only the silence replay draws from it — fix5
+/// keeps its own (one per session) limit. Held only for brief
+/// synchronous updates, never across an await.
+struct ReplayBudget {
+    tokens: u32,
+    requests_since_refill: u32,
+    concurrent: u32,
+    sources: HashMap<Option<IpAddr>, SourceReplayBudget>,
+}
+
+static REPLAY_BUDGET: LazyLock<Mutex<ReplayBudget>> = LazyLock::new(|| {
+    Mutex::new(ReplayBudget {
+        tokens: REPLAY_BUCKET_CAPACITY,
+        requests_since_refill: 0,
+        concurrent: 0,
+        sources: HashMap::new(),
+    })
 });
 
 /// Process-wide monotonic id minted once per CONNECT session, so
@@ -228,8 +281,9 @@ pub(crate) fn next_replay_request_id() -> u64 {
 }
 
 /// Count one primary CONNECT request towards the bucket refill: one
-/// token per [`REPLAY_BUCKET_REFILL_REQUESTS`] requests.
-pub(crate) fn replay_budget_note_primary_request() {
+/// token per [`REPLAY_BUCKET_REFILL_REQUESTS`] requests, globally and
+/// for the requesting source.
+pub(crate) fn replay_budget_note_primary_request(peer_ip: Option<IpAddr>) {
     let mut budget = REPLAY_BUDGET.lock();
     budget.requests_since_refill += 1;
     if budget.requests_since_refill >= REPLAY_BUCKET_REFILL_REQUESTS {
@@ -238,6 +292,42 @@ pub(crate) fn replay_budget_note_primary_request() {
             budget.tokens += 1;
         }
     }
+    let source = source_budget_entry(&mut budget, peer_ip);
+    {
+        source.requests_since_refill += 1;
+        if source.requests_since_refill >= REPLAY_BUCKET_REFILL_REQUESTS {
+            source.requests_since_refill = 0;
+            if source.tokens < REPLAY_BUCKET_PER_SOURCE_CAPACITY {
+                source.tokens += 1;
+            }
+        }
+    }
+    drop(budget);
+}
+
+/// Get the budget entry for `peer_ip`, inserting a fresh one when the
+/// map is below its bound and evicting an idle source when it is not.
+/// A source with a live slot is never evicted; at most
+/// [`MAX_CONCURRENT_REPLAYS`] such sources exist, so the scan always
+/// finds an idle entry when the map is full.
+fn source_budget_entry(
+    budget: &mut ReplayBudget,
+    peer_ip: Option<IpAddr>,
+) -> &mut SourceReplayBudget {
+    if !budget.sources.contains_key(&peer_ip) && budget.sources.len() >= MAX_TRACKED_REPLAY_SOURCES
+    {
+        let victim = budget
+            .sources
+            .iter()
+            .find_map(|(ip, source)| (source.concurrent == 0).then_some(*ip));
+        if let Some(victim) = victim {
+            budget.sources.remove(&victim);
+        }
+    }
+    budget
+        .sources
+        .entry(peer_ip)
+        .or_insert_with(SourceReplayBudget::new)
 }
 
 /// The global replay budget as observed at one decision point:
@@ -249,6 +339,8 @@ pub(crate) fn replay_budget_note_primary_request() {
 pub(crate) struct ReplayBudgetSnapshot {
     pub(crate) tokens: u32,
     pub(crate) concurrent: u32,
+    pub(crate) source_tokens: u32,
+    pub(crate) source_concurrent: u32,
 }
 
 impl ReplayBudgetSnapshot {
@@ -261,6 +353,16 @@ impl ReplayBudgetSnapshot {
     pub(crate) const fn slot_available(self) -> bool {
         self.concurrent < MAX_CONCURRENT_REPLAYS
     }
+
+    /// Whether the requesting source still has a bucket token.
+    pub(crate) const fn source_token_available(self) -> bool {
+        self.source_tokens > 0
+    }
+
+    /// Whether the requesting source still has a replay slot.
+    pub(crate) const fn source_slot_available(self) -> bool {
+        self.source_concurrent < MAX_CONCURRENT_REPLAYS_PER_SOURCE
+    }
 }
 
 /// A held replay concurrency slot: dropping it releases the slot.
@@ -270,11 +372,13 @@ impl ReplayBudgetSnapshot {
 /// resolution, and the hedge-loser observer all move this guard
 /// instead of counting releases by hand, so a slot is released
 /// exactly once and can never leak on an early return.
-pub(crate) struct ReplaySlotGuard;
+pub(crate) struct ReplaySlotGuard {
+    peer_ip: Option<IpAddr>,
+}
 
 impl Drop for ReplaySlotGuard {
     fn drop(&mut self) {
-        replay_budget_finish();
+        replay_budget_finish(self.peer_ip);
     }
 }
 
@@ -321,11 +425,18 @@ impl ReplayAdmission {
 /// the client went away): the state at log time, not a decision
 /// snapshot — only [`replay_budget_try_start`] returns a
 /// decision-point snapshot.
-pub(crate) fn replay_budget_snapshot() -> ReplayBudgetSnapshot {
+pub(crate) fn replay_budget_snapshot_for(peer_ip: Option<IpAddr>) -> ReplayBudgetSnapshot {
     let budget = REPLAY_BUDGET.lock();
+    let source = budget
+        .sources
+        .get(&peer_ip)
+        .copied()
+        .unwrap_or_else(SourceReplayBudget::new);
     ReplayBudgetSnapshot {
         tokens: budget.tokens,
         concurrent: budget.concurrent,
+        source_tokens: source.tokens,
+        source_concurrent: source.concurrent,
     }
 }
 
@@ -335,18 +446,30 @@ pub(crate) fn replay_budget_snapshot() -> ReplayBudgetSnapshot {
 /// reservation is applied only when both are available — a failed
 /// admission never leaves a partially acquired resource behind.
 /// The caller must not claim the per-request token then.
-pub(crate) fn replay_budget_try_start() -> ReplayAdmission {
+pub(crate) fn replay_budget_try_start(peer_ip: Option<IpAddr>) -> ReplayAdmission {
     let mut budget = REPLAY_BUDGET.lock();
+    let source = budget
+        .sources
+        .get(&peer_ip)
+        .copied()
+        .unwrap_or_else(SourceReplayBudget::new);
     let snapshot = ReplayBudgetSnapshot {
         tokens: budget.tokens,
         concurrent: budget.concurrent,
+        source_tokens: source.tokens,
+        source_concurrent: source.concurrent,
     };
-    let admission = match (snapshot.token_available(), snapshot.slot_available()) {
+    let token_available = snapshot.token_available() && snapshot.source_token_available();
+    let slot_available = snapshot.slot_available() && snapshot.source_slot_available();
+    let admission = match (token_available, slot_available) {
         (true, true) => {
             budget.tokens -= 1;
             budget.concurrent += 1;
+            let source = source_budget_entry(&mut budget, peer_ip);
+            source.tokens -= 1;
+            source.concurrent += 1;
             ReplayAdmission::Admitted {
-                slot: ReplaySlotGuard,
+                slot: ReplaySlotGuard { peer_ip },
                 token: ReplayTokenGuard,
                 snapshot,
             }
@@ -372,9 +495,20 @@ pub(crate) fn replay_budget_try_start() -> ReplayAdmission {
 /// bucket token is spent, not refunded. Only the guard's `Drop`
 /// calls this — callers move the guard instead of counting
 /// releases by hand.
-fn replay_budget_finish() {
+fn replay_budget_finish(peer_ip: Option<IpAddr>) {
     let mut budget = REPLAY_BUDGET.lock();
     budget.concurrent = budget.concurrent.saturating_sub(1);
+    let remove = if let Some(source) = budget.sources.get_mut(&peer_ip) {
+        source.concurrent = source.concurrent.saturating_sub(1);
+        source.concurrent == 0
+            && source.tokens == REPLAY_BUCKET_PER_SOURCE_CAPACITY
+            && source.requests_since_refill == 0
+    } else {
+        false
+    };
+    if remove {
+        budget.sources.remove(&peer_ip);
+    }
 }
 
 /// Counters for the post-send replay mechanisms, exposed on
@@ -1001,6 +1135,7 @@ pub(crate) fn reset_replay_state_for_tests() {
     budget.tokens = REPLAY_BUCKET_CAPACITY;
     budget.requests_since_refill = 0;
     budget.concurrent = 0;
+    budget.sources.clear();
 }
 
 /// How many replay concurrency slots are held right now. Tests
@@ -1173,7 +1308,7 @@ pub(crate) struct ReplayDialCtx {
     /// millisecond offsets on the outcome record.
     pub(crate) session_started_at: Instant,
     /// Client source IP for selection-time failed-auth accounting.
-    pub(crate) peer_ip: Option<std::net::IpAddr>,
+    pub(crate) peer_ip: Option<IpAddr>,
 }
 
 /// The replay phase, for the epoch loop's timer guard: the timer
@@ -1297,6 +1432,13 @@ pub(crate) struct RaceShared {
     /// short by the client going away is not mistaken for one cut
     /// short by the primary closing.
     pub(crate) client_gone: AtomicBool,
+    /// Set when the Racing phase hits its fixed deadline: the secondary
+    /// leg is closed and can no longer win the race, independent of
+    /// client-driven relay activity.
+    pub(crate) race_closed: AtomicBool,
+    /// Wakes the race reader when `race_closed` is set so it drops the
+    /// secondary leg promptly instead of waiting for traffic.
+    pub(crate) race_cancel: tokio::sync::Notify,
 }
 
 impl RaceShared {
@@ -1318,6 +1460,8 @@ impl RaceShared {
                 secondary_tunnel_id: None,
             }),
             client_gone: AtomicBool::new(false),
+            race_closed: AtomicBool::new(false),
+            race_cancel: tokio::sync::Notify::const_new(),
         }
     }
 
@@ -1668,6 +1812,7 @@ where
             Primary(io::Result<usize>),
             Secondary(io::Result<usize>),
             Arrived(Result<SecondaryLeg, oneshot::error::RecvError>),
+            Cancelled,
         }
         // Heap buffers: RELAY_BUF_SIZE stack buffers would push this
         // future (and every caller awaiting it) past the large-future
@@ -1678,9 +1823,13 @@ where
         let mut buf_p = vec![0u8; RELAY_BUF_SIZE].into_boxed_slice();
         let mut buf_s: Option<Box<[u8]>> = None;
         loop {
+            if self.shared.race_closed.load(Ordering::Relaxed) {
+                self.secondary = None;
+            }
             let read = tokio::select! {
                 biased;
                 res = self.primary_read.read(&mut buf_p[..]) => Read::Primary(res),
+                () = self.shared.race_cancel.notified() => Read::Cancelled,
                 res = async {
                     match (self.secondary.as_mut(), buf_s.as_mut()) {
                         (Some(leg), Some(buf)) => leg.stream.read(&mut buf[..]).await,
@@ -1720,6 +1869,10 @@ where
                     if self.secondary.is_some() && buf_s.is_none() {
                         buf_s = Some(vec![0u8; RELAY_BUF_SIZE].into_boxed_slice());
                     }
+                    None
+                }
+                Read::Cancelled => {
+                    self.secondary = None;
                     None
                 }
             };
@@ -1773,6 +1926,10 @@ where
     /// bytes already went to the primary and a secondary win would
     /// lose them, so the secondary is dropped and the primary wins.
     async fn on_secondary(&mut self, chunk: &[u8]) -> Option<RaceReaderDone> {
+        if self.shared.race_closed.load(Ordering::Relaxed) {
+            self.secondary = None;
+            return None;
+        }
         if chunk.is_empty() {
             // The secondary closed without answering: it failed, the
             // primary continues, and the replay is over.

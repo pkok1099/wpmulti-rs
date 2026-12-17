@@ -5803,6 +5803,101 @@ async fn test_zero_response_retry_retries_after_reset_large_prefix() {
 }
 
 #[tokio::test]
+async fn test_racing_phase_deadline_releases_slot_under_client_keepalive() {
+    use crate::proxy::replay::{
+        RACING_MAX_DURATION, REPLAY_TEST_LOCK, replay_budget_concurrent_for_tests, replay_metrics,
+        reset_replay_state_for_tests,
+    };
+    use crate::proxy::router::connect_via_router;
+    use crate::proxy::{
+        CopyEndKind, ZeroResponseRetry, copy_bidirectional_with_zero_response_retry,
+    };
+
+    // Audit run-1 #65: once both legs are silent, the Racing phase ends
+    // at its fixed deadline and releases the replay slot. Client
+    // keepalives keep the session alive but cannot extend the race.
+    let _replay_guard = REPLAY_TEST_LOCK.lock().await;
+    reset_replay_state_for_tests();
+
+    let msg = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let blackhole_a = spawn_blackhole_tcp_server(usize::MAX).await;
+    let blackhole_b = spawn_blackhole_tcp_server(usize::MAX).await;
+    let target = TargetAddr::Ip(test_echo_target(blackhole_a));
+
+    let pool = Arc::new(PoolRouter::new(PoolStrategy::RoundRobin, true));
+    pool.add_tunnel(
+        "dead-1",
+        Arc::new(MockTunnelTarget::new("dead-1").with_dial_redirect(blackhole_a)),
+    );
+    pool.add_tunnel(
+        "dead-2",
+        Arc::new(MockTunnelTarget::new("dead-2").with_dial_redirect(blackhole_b)),
+    );
+    let router: Arc<dyn TunnelRouter> = pool;
+    let selector = TunnelSelector::DefaultPool;
+
+    let (first_stream, first_id, _) = connect_via_router(&router, &selector, &target, None, None)
+        .await
+        .expect("first dial must succeed");
+    assert_eq!(first_id.as_deref(), Some("dead-1"));
+
+    let (mut client, mut server) = tokio::io::duplex(2048);
+    let retry = ZeroResponseRetry::new(&router, &selector, &target, None, "SOCKS5", Vec::new())
+        .with_peer_ip(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))));
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            async move {
+                let mut tunnel_id = first_id;
+                let result = copy_bidirectional_with_zero_response_retry(
+                    &mut server,
+                    first_stream,
+                    Duration::from_secs(30),
+                    Some(retry),
+                    &mut tunnel_id,
+                )
+                .await;
+                (result, tunnel_id)
+            },
+            async move {
+                client.write_all(msg).await.unwrap();
+                let mut waited = Duration::ZERO;
+                while replay_budget_concurrent_for_tests() == 0 && waited < Duration::from_secs(5) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    waited += Duration::from_millis(25);
+                }
+                assert_eq!(
+                    replay_budget_concurrent_for_tests(),
+                    1,
+                    "the silence replay must be admitted and racing"
+                );
+                let started = tokio::time::Instant::now();
+                while started.elapsed() < RACING_MAX_DURATION + Duration::from_secs(1) {
+                    client.write_all(b"x").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                assert_eq!(
+                    replay_budget_concurrent_for_tests(),
+                    0,
+                    "the racing deadline must release the slot despite client keepalives"
+                );
+                drop(client);
+            }
+        )
+    })
+    .await
+    .expect("test must finish within 30s");
+
+    let (result, tunnel_id) = result;
+    assert_eq!(result.kind, CopyEndKind::ClientAborted);
+    assert_eq!(tunnel_id.as_deref(), Some("dead-1"));
+    let metrics = replay_metrics();
+    assert_eq!(metrics.claimed_silence.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.request_sent.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.secondary_wins.load(Ordering::Relaxed), 0);
+    assert_eq!(replay_budget_concurrent_for_tests(), 0);
+}
+
+#[tokio::test]
 async fn test_zero_response_retry_no_retry_after_reset_with_response() {
     use crate::proxy::router::connect_via_router;
     use crate::proxy::{
@@ -6850,9 +6945,10 @@ async fn test_replay_decision_record_at_trigger_has_required_fields() {
 /// bucket — not the concurrency cap — is what runs out.
 fn drain_replay_bucket_tokens() {
     use crate::proxy::replay::{ReplayAdmission, replay_budget_try_start};
-    for _ in 0..10 {
+    for source in 1..=10u8 {
+        let peer = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, source)));
         assert!(matches!(
-            replay_budget_try_start(),
+            replay_budget_try_start(peer),
             ReplayAdmission::Admitted { .. }
         ));
     }
@@ -6986,17 +7082,20 @@ async fn test_replay_budget_suppression_splits_token_and_slot() {
     let _replay_guard = REPLAY_TEST_LOCK.lock().await;
     reset_replay_state_for_tests();
 
-    // Admit one replay and keep its concurrency slot held; the
-    // token is spent at reservation. The caller drives the budget
-    // into a known state first, so an admission must succeed here.
-    let admit_holding_slot = || match replay_budget_try_start() {
-        ReplayAdmission::Admitted {
-            slot,
-            token: _token,
-            ..
-        } => slot,
-        ReplayAdmission::Suppressed { reason, .. } => {
-            panic!("expected admission, got suppression {reason:?}")
+    // Admit one replay from a fresh source and keep its concurrency
+    // slot held; the token is spent at reservation. Each source has
+    // its own sub-caps, so global-cap tests use distinct sources.
+    let admit_holding_slot = |source: u8| {
+        let peer = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, source)));
+        match replay_budget_try_start(peer) {
+            ReplayAdmission::Admitted {
+                slot,
+                token: _token,
+                ..
+            } => slot,
+            ReplayAdmission::Suppressed { reason, .. } => {
+                panic!("expected admission, got suppression {reason:?}")
+            }
         }
     };
 
@@ -7004,17 +7103,20 @@ async fn test_replay_budget_suppression_splits_token_and_slot() {
     // the 10 tokens still left) and the next admission names the
     // full cap, not the bucket.
     let mut held: Vec<ReplaySlotGuard> = Vec::new();
-    for _ in 0..4 {
-        held.push(admit_holding_slot());
+    for source in 1..=4u8 {
+        held.push(admit_holding_slot(source));
     }
     assert_eq!(replay_budget_concurrent_for_tests(), 4);
-    match replay_budget_try_start() {
+    let next_peer = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)));
+    match replay_budget_try_start(next_peer) {
         ReplayAdmission::Suppressed { reason, snapshot } => {
             assert_eq!(reason, SuppressReason::ConcurrencyFull);
             assert_eq!(snapshot.tokens, 6);
             assert_eq!(snapshot.concurrent, 4);
             assert!(snapshot.token_available());
             assert!(!snapshot.slot_available());
+            assert!(snapshot.source_token_available());
+            assert!(snapshot.source_slot_available());
         }
         ReplayAdmission::Admitted { .. } => panic!("expected suppression, got admission"),
     }
@@ -7024,17 +7126,20 @@ async fn test_replay_budget_suppression_splits_token_and_slot() {
     // Token empty, slots free: spend the remaining 6 tokens one at
     // a time (releasing each slot right away) and the next
     // admission names the empty bucket, not the cap.
-    for _ in 0..6 {
-        drop(admit_holding_slot());
+    for source in 5..=10u8 {
+        drop(admit_holding_slot(source));
     }
     assert_eq!(replay_budget_concurrent_for_tests(), 0);
-    match replay_budget_try_start() {
+    let next_peer = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11)));
+    match replay_budget_try_start(next_peer) {
         ReplayAdmission::Suppressed { reason, snapshot } => {
             assert_eq!(reason, SuppressReason::TokenEmpty);
             assert_eq!(snapshot.tokens, 0);
             assert_eq!(snapshot.concurrent, 0);
             assert!(!snapshot.token_available());
             assert!(snapshot.slot_available());
+            assert!(snapshot.source_token_available());
+            assert!(snapshot.source_slot_available());
         }
         ReplayAdmission::Admitted { .. } => panic!("expected suppression, got admission"),
     }
@@ -7045,27 +7150,246 @@ async fn test_replay_budget_suppression_splits_token_and_slot() {
     // still full.
     reset_replay_state_for_tests();
     let mut held: Vec<ReplaySlotGuard> = Vec::new();
-    for _ in 0..4 {
-        held.push(admit_holding_slot());
+    for source in 1..=4u8 {
+        held.push(admit_holding_slot(source));
     }
+    let mut next_source = 5u8;
     for _ in 0..3 {
         held.truncate(2);
         for _ in 0..2 {
-            held.push(admit_holding_slot());
+            held.push(admit_holding_slot(next_source));
+            next_source += 1;
         }
     }
     assert_eq!(replay_budget_concurrent_for_tests(), 4);
-    match replay_budget_try_start() {
+    let next_peer = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, next_source)));
+    match replay_budget_try_start(next_peer) {
         ReplayAdmission::Suppressed { reason, snapshot } => {
             assert_eq!(reason, SuppressReason::BothExhausted);
             assert_eq!(snapshot.tokens, 0);
             assert_eq!(snapshot.concurrent, 4);
             assert!(!snapshot.token_available());
             assert!(!snapshot.slot_available());
+            assert!(snapshot.source_token_available());
+            assert!(snapshot.source_slot_available());
         }
         ReplayAdmission::Admitted { .. } => panic!("expected suppression, got admission"),
     }
     drop(held);
+}
+
+#[tokio::test]
+async fn test_public_listener_helpers_enforce_per_source_ip_cap() {
+    use crate::core::listener::MAX_CONNS_PER_SOURCE_IP;
+    use tokio::net::TcpSocket;
+
+    // Audit run-1 #35: the public listener helpers cap one source IP
+    // at the same fair share as the daemon listeners, so one peer
+    // cannot occupy the whole shared 4096-permit budget.
+    let echo_addr = spawn_echo_tcp_server().await;
+    let target = Arc::new(MockTunnelTarget::new("cap-tunnel").with_dial_redirect(echo_addr));
+    let router: Arc<dyn TunnelRouter> =
+        Arc::new(SingleTunnelRouter::new("cap-tunnel", target, None));
+
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_addr = socks_listener.local_addr().unwrap();
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let r = Arc::clone(&router);
+    tokio::spawn(async move {
+        let _ = super::run_socks5_listener(socks_listener, r).await;
+    });
+    let r = Arc::clone(&router);
+    tokio::spawn(async move {
+        let _ = super::run_http_listener(http_listener, r).await;
+    });
+
+    let greedy = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    let other = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+
+    async fn connect_from(source: IpAddr, dst: SocketAddr) -> TcpStream {
+        let socket = match source {
+            IpAddr::V4(_) => TcpSocket::new_v4().unwrap(),
+            IpAddr::V6(_) => TcpSocket::new_v6().unwrap(),
+        };
+        socket.bind(SocketAddr::new(source, 0)).unwrap();
+        socket.connect(dst).await.unwrap()
+    }
+
+    let mut held = Vec::with_capacity(MAX_CONNS_PER_SOURCE_IP);
+    for _ in 0..MAX_CONNS_PER_SOURCE_IP {
+        held.push(
+            super::SHARED_PROXY_IP_TRACKER
+                .try_acquire(greedy)
+                .expect("slot below the per-IP cap must succeed"),
+        );
+    }
+    assert!(
+        super::SHARED_PROXY_IP_TRACKER.try_acquire(greedy).is_none(),
+        "one slot past the per-IP cap must be refused"
+    );
+
+    // Both helpers reject the over-cap source promptly (without taking
+    // a global permit).
+    for addr in [socks_addr, http_addr] {
+        let mut over = connect_from(greedy, addr).await;
+        let mut byte = [0u8; 1];
+        let closed = tokio::time::timeout(Duration::from_secs(5), over.read(&mut byte)).await;
+        assert!(
+            matches!(closed, Ok(Ok(0))),
+            "over-cap {addr} connection must be closed promptly, got {closed:?}"
+        );
+    }
+
+    // Another source IP is still served while the greedy one is capped.
+    let mut other_stream = connect_from(other, socks_addr).await;
+    other_stream
+        .write_all(&[SOCKS5_VERSION, 1, METHOD_NO_AUTH])
+        .await
+        .unwrap();
+    let mut greeting = [0u8; 2];
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        other_stream.read_exact(&mut greeting),
+    )
+    .await
+    .expect("another IP must still get a session")
+    .unwrap();
+    assert_eq!(greeting, [SOCKS5_VERSION, METHOD_NO_AUTH]);
+    drop(other_stream);
+
+    // Releasing one slot frees it for the greedy IP again.
+    held.pop();
+    let mut recovered = connect_from(greedy, socks_addr).await;
+    recovered
+        .write_all(&[SOCKS5_VERSION, 1, METHOD_NO_AUTH])
+        .await
+        .unwrap();
+    let mut greeting = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), recovered.read_exact(&mut greeting))
+        .await
+        .expect("a released slot must be reusable by the same IP")
+        .unwrap();
+    assert_eq!(greeting, [SOCKS5_VERSION, METHOD_NO_AUTH]);
+    drop(recovered);
+    drop(held);
+}
+
+#[tokio::test]
+async fn test_replay_budget_per_source_sub_caps() {
+    use crate::proxy::replay::{
+        REPLAY_TEST_LOCK, ReplayAdmission, ReplaySlotGuard, SuppressReason,
+        replay_budget_concurrent_for_tests, replay_budget_try_start, reset_replay_state_for_tests,
+    };
+
+    // Audit run-1 #65: one source IP cannot spend the whole shared
+    // bucket or pin all the concurrency slots. The per-source slot
+    // cap leaves the global slots free for other peers, and once the
+    // source's own tokens are spent another peer still gets a replay.
+    let _replay_guard = REPLAY_TEST_LOCK.lock().await;
+    reset_replay_state_for_tests();
+    let source_a = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)));
+    let source_b = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)));
+
+    let mut held: Vec<ReplaySlotGuard> = Vec::new();
+    match replay_budget_try_start(source_a) {
+        ReplayAdmission::Admitted { slot, .. } => held.push(slot),
+        ReplayAdmission::Suppressed { reason, .. } => {
+            panic!("first source slot must be admitted, got {reason:?}")
+        }
+    }
+    match replay_budget_try_start(source_a) {
+        ReplayAdmission::Suppressed { reason, snapshot } => {
+            assert_eq!(reason, SuppressReason::ConcurrencyFull);
+            assert_eq!(snapshot.concurrent, 1);
+            assert_eq!(snapshot.source_concurrent, 1);
+            assert!(snapshot.token_available());
+            assert!(snapshot.source_token_available());
+            assert!(snapshot.slot_available(), "global slots must still be free");
+            assert!(!snapshot.source_slot_available());
+        }
+        ReplayAdmission::Admitted { .. } => panic!("per-source slot cap must suppress"),
+    }
+    match replay_budget_try_start(source_b) {
+        ReplayAdmission::Admitted { slot, .. } => held.push(slot),
+        ReplayAdmission::Suppressed { reason, .. } => {
+            panic!("another source must still be admitted, got {reason:?}")
+        }
+    }
+    assert_eq!(replay_budget_concurrent_for_tests(), 2);
+    drop(held);
+
+    // Spend source A's remaining per-source token; its token bucket
+    // is then empty even though the global bucket still has tokens.
+    match replay_budget_try_start(source_a) {
+        ReplayAdmission::Admitted { slot, .. } => drop(slot),
+        ReplayAdmission::Suppressed { reason, .. } => {
+            panic!("second source token must be admitted, got {reason:?}")
+        }
+    }
+    match replay_budget_try_start(source_a) {
+        ReplayAdmission::Suppressed { reason, snapshot } => {
+            assert_eq!(reason, SuppressReason::TokenEmpty);
+            assert_eq!(snapshot.source_tokens, 0);
+            assert!(!snapshot.source_token_available());
+            assert!(
+                snapshot.token_available(),
+                "global bucket must still hold tokens"
+            );
+        }
+        ReplayAdmission::Admitted { .. } => panic!("per-source token cap must suppress"),
+    }
+    match replay_budget_try_start(source_b) {
+        ReplayAdmission::Admitted { slot, .. } => drop(slot),
+        ReplayAdmission::Suppressed { reason, .. } => {
+            panic!("another source must still get a token, got {reason:?}")
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_silence_replay_does_not_spend_budget_when_token_claimed() {
+    use crate::proxy::replay::{
+        PostSendReplayToken, REPLAY_TEST_LOCK, ReplaySource, SilencePhase, SilenceReplay,
+        replay_budget_snapshot_for, replay_metrics, reset_replay_state_for_tests,
+    };
+
+    // Audit run-1 #65: when the session's one post-send replay token
+    // was already claimed (for example by a fix5 retry), the silence
+    // trigger must be suppressed without spending a bucket token.
+    let _replay_guard = REPLAY_TEST_LOCK.lock().await;
+    reset_replay_state_for_tests();
+    let mut state = super::RetryCopy {
+        activity: Arc::new(super::RelayActivity::new(false)),
+        client_bytes: Arc::new(AtomicU64::new(0)),
+        tunnel_bytes: Arc::new(AtomicU64::new(0)),
+        prefix: Arc::new(super::RetryPrefix::new(Vec::new())),
+        retried: false,
+        idle_timeout: Duration::from_secs(5),
+        started_at: std::time::Instant::now(),
+        retry_reason: "test",
+        replay_token: PostSendReplayToken::new(),
+        dial_ctx: None,
+        seed_len: 0,
+        silence: SilenceReplay::new(),
+        request_id: 1,
+    };
+    state.silence.header = Some(Arc::from(
+        b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".as_slice(),
+    ));
+    state.silence.header_written_at = Some(std::time::Instant::now());
+    state.silence.phase = SilencePhase::Armed;
+    assert!(state.replay_token.claim(ReplaySource::Fix5));
+
+    let before = replay_budget_snapshot_for(None);
+    assert!(!state.start_silence_replay(false, None));
+    let after = replay_budget_snapshot_for(None);
+    assert_eq!(before.tokens, after.tokens, "no bucket token may be spent");
+    assert_eq!(before.concurrent, after.concurrent);
+    assert_eq!(before.source_tokens, after.source_tokens);
+    let metrics = replay_metrics();
+    assert_eq!(metrics.suppressed_token_claimed.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.claimed_silence.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

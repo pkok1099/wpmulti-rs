@@ -16,13 +16,16 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::core::listener::PerIpConnTracker;
+
 use replay::{
-    HEDGE_LOSER_OBSERVE_DEADLINE, HedgeLoserCtx, MAX_CONCURRENT_REPLAYS, PostSendReplayToken,
-    RACE_PRIMARY, RACE_SECONDARY_FAILED, REPLAY_BUCKET_CAPACITY, RaceReaderArgs, RaceReaderDone,
-    ReplayAdmission, ReplayBudgetSnapshot, ReplayDialCtx, ReplayDialOutcome, ReplaySlotGuard,
-    ReplaySource, SILENCE_REPLAY_DELAY, SafeGetParse, SecondaryLeg, SilencePhase, SilenceReplay,
-    SuppressReason, UpstreamRaceReader, dial_secondary_leg, next_replay_request_id,
-    parse_safe_http_get_header, replay_budget_note_primary_request, replay_budget_snapshot,
+    HEDGE_LOSER_OBSERVE_DEADLINE, HedgeLoserCtx, MAX_CONCURRENT_REPLAYS,
+    MAX_CONCURRENT_REPLAYS_PER_SOURCE, PostSendReplayToken, RACE_PRIMARY, RACE_SECONDARY_FAILED,
+    RACING_MAX_DURATION, REPLAY_BUCKET_CAPACITY, REPLAY_BUCKET_PER_SOURCE_CAPACITY, RaceReaderArgs,
+    RaceReaderDone, ReplayAdmission, ReplayBudgetSnapshot, ReplayDialCtx, ReplayDialOutcome,
+    ReplaySlotGuard, ReplaySource, SILENCE_REPLAY_DELAY, SafeGetParse, SecondaryLeg, SilencePhase,
+    SilenceReplay, SuppressReason, UpstreamRaceReader, dial_secondary_leg, next_replay_request_id,
+    parse_safe_http_get_header, replay_budget_note_primary_request, replay_budget_snapshot_for,
     replay_budget_try_start, replay_metrics, spawn_hedge_loser_observer,
 };
 
@@ -55,6 +58,15 @@ const MAX_PROXY_CONCURRENT_CONNS: usize = 4096;
 /// cap is for embedders driving the helpers directly.
 static SHARED_PROXY_CONN_SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONCURRENT_CONNS)));
+
+/// Per-source-IP connection accounting shared by the public listener
+/// helpers (audit run-1 #35): in addition to the process-wide 4096
+/// semaphore, one source IP may hold at most
+/// [`crate::core::listener::MAX_CONNS_PER_SOURCE_IP`] concurrent helper
+/// sessions, the same 1/16 fair share the daemon listeners enforce, so
+/// one peer cannot occupy the whole shared budget.
+static SHARED_PROXY_IP_TRACKER: std::sync::LazyLock<Arc<PerIpConnTracker>> =
+    std::sync::LazyLock::new(|| Arc::new(PerIpConnTracker::default()));
 
 /// Idle timeout for an established CONNECT session (audit run-1,
 /// `wpmulti/proxy:established-connect-no-idle-timeout`): 5 minutes
@@ -503,6 +515,12 @@ impl RetryCopy {
         }
     }
 
+    /// The replay budget state for this session's principal (source
+    /// IP), for suppression records that are not admission decisions.
+    fn replay_budget_snapshot(&self) -> ReplayBudgetSnapshot {
+        replay_budget_snapshot_for(self.dial_ctx.as_ref().and_then(|ctx| ctx.peer_ip))
+    }
+
     /// Transfer the held replay budget slot to the hedge-loser
     /// observer: the session stops owning it (so the epoch-end
     /// backstop cannot release it twice) and the observer releases
@@ -675,6 +693,12 @@ impl RetryCopy {
             bucket_capacity = REPLAY_BUCKET_CAPACITY,
             token_available = snapshot.token_available(),
             slot_available = snapshot.slot_available(),
+            source_active_replays = snapshot.source_concurrent,
+            source_max_concurrent_replays = MAX_CONCURRENT_REPLAYS_PER_SOURCE,
+            source_bucket_tokens = snapshot.source_tokens,
+            source_bucket_capacity = REPLAY_BUCKET_PER_SOURCE_CAPACITY,
+            source_token_available = snapshot.source_token_available(),
+            source_slot_available = snapshot.source_slot_available(),
             admission_result = "suppressed",
             "safe HTTP silence replay suppressed"
         );
@@ -728,13 +752,38 @@ impl RetryCopy {
         }
     }
 
+    /// The Racing phase hit its fixed deadline: close the secondary
+    /// leg and release the replay slot, leaving the primary live.
+    /// Client keepalives cannot extend this timer.
+    fn on_race_timeout(&mut self, primary_tunnel: Option<&str>) {
+        self.check_replay_resolution(primary_tunnel);
+        if self.silence.phase != SilencePhase::Racing {
+            return;
+        }
+        self.silence.phase = SilencePhase::Done;
+        self.silence
+            .shared
+            .race_closed
+            .store(true, Ordering::Relaxed);
+        self.silence.shared.race_cancel.notify_one();
+        self.finish_replay_budget();
+        tracing::info!(
+            request_id = self.request_id,
+            protocol = self.dial_ctx.as_ref().map_or("?", |ctx| ctx.protocol),
+            primary_tunnel = ?primary_tunnel,
+            "safe HTTP silence replay: race deadline reached; secondary closed, primary continues"
+        );
+    }
+
     /// The 2.5 s timer fired on an eligible GET: start the replay if
     /// every condition still holds, and return whether the dial
     /// should be spawned (the spawn itself happens outside the
     /// select loop, so it cannot borrow the dial set the loop is
-    /// polling). The global budget is reserved before the shared
-    /// token is claimed, so a budget failure leaves the token free
-    /// for a fix5 retry later in the session.
+    /// polling). The session's shared post-send token is claimed
+    /// before the budget is reserved and released again when the
+    /// admission is suppressed, so a budget failure leaves the token
+    /// free for a fix5 retry and a token-claim failure spends no
+    /// bucket token.
     fn start_silence_replay(&mut self, client_done: bool, primary_tunnel: Option<&str>) -> bool {
         let Some(header) = self.silence.header.clone() else {
             return false;
@@ -744,34 +793,23 @@ impl RetryCopy {
         // outcome, race resolution) can state when the 2.5 s
         // decision point was reached.
         self.silence.trigger_fired_at = Some(Instant::now());
-        if self.tunnel_bytes.load(Ordering::Relaxed) > 0 {
+        if let Some(reason) = self.silence_replay_precondition(client_done, header.len()) {
+            self.suppress_silence_replay(reason, primary_tunnel, self.replay_budget_snapshot());
+            return false;
+        }
+        if !self.replay_token.claim(ReplaySource::SilenceReplay) {
             self.suppress_silence_replay(
-                SuppressReason::ResponseStarted,
+                SuppressReason::TokenClaimed,
                 primary_tunnel,
-                replay_budget_snapshot(),
+                self.replay_budget_snapshot(),
             );
             return false;
         }
-        if client_done {
-            self.suppress_silence_replay(
-                SuppressReason::ClientGone,
-                primary_tunnel,
-                replay_budget_snapshot(),
-            );
-            return false;
-        }
-        if self.client_bytes.load(Ordering::Relaxed) > header.len() as u64 {
-            self.suppress_silence_replay(
-                SuppressReason::ClientSentMore,
-                primary_tunnel,
-                replay_budget_snapshot(),
-            );
-            return false;
-        }
+        let peer_ip = self.dial_ctx.as_ref().and_then(|ctx| ctx.peer_ip);
         // The admission classifies both budget constraints at the
         // decision point and names the binding one; the snapshot
         // it returns is the budget state the decision was based on.
-        let admission = replay_budget_try_start();
+        let admission = replay_budget_try_start(peer_ip);
         let snapshot = admission.snapshot();
         match admission {
             ReplayAdmission::Admitted {
@@ -782,21 +820,15 @@ impl RetryCopy {
                 // The token guard is spent at reservation and
                 // releases nothing on drop; the slot guard is
                 // held until the replay resolves or is observed.
+                self.retried = true;
+                replay_metrics().inc_claimed(ReplaySource::SilenceReplay);
                 self.silence.slot = Some(slot);
             }
             ReplayAdmission::Suppressed { reason, .. } => {
+                self.replay_token.release(ReplaySource::SilenceReplay);
                 self.suppress_silence_replay(reason, primary_tunnel, snapshot);
                 return false;
             }
-        }
-        if !self.claim_post_send_replay(ReplaySource::SilenceReplay) {
-            self.finish_replay_budget();
-            self.suppress_silence_replay(
-                SuppressReason::TokenClaimed,
-                primary_tunnel,
-                replay_budget_snapshot(),
-            );
-            return false;
         }
         self.silence.phase = SilencePhase::Dialing;
         replay_metrics().inc_silence_trigger();
@@ -827,6 +859,25 @@ impl RetryCopy {
             "safe HTTP silence replay decision"
         );
         true
+    }
+
+    /// Whether the silence trigger must be suppressed before any
+    /// budget or replay token is touched: the primary answered, the
+    /// client went away, or the client sent past the GET header.
+    fn silence_replay_precondition(
+        &self,
+        client_done: bool,
+        header_len: usize,
+    ) -> Option<SuppressReason> {
+        if self.tunnel_bytes.load(Ordering::Relaxed) > 0 {
+            Some(SuppressReason::ResponseStarted)
+        } else if client_done {
+            Some(SuppressReason::ClientGone)
+        } else if self.client_bytes.load(Ordering::Relaxed) > header_len as u64 {
+            Some(SuppressReason::ClientSentMore)
+        } else {
+            None
+        }
     }
 
     /// Spawn the secondary dial task into the epoch's dial set. The
@@ -896,14 +947,14 @@ impl RetryCopy {
                 }
             }
             ReplayDialOutcome::Suppressed(reason) => {
-                self.suppress_silence_replay(reason, primary_tunnel, replay_budget_snapshot());
+                self.suppress_silence_replay(reason, primary_tunnel, self.replay_budget_snapshot());
                 self.finish_replay_budget();
             }
             ReplayDialOutcome::NoTunnel => {
                 self.suppress_silence_replay(
                     SuppressReason::NoTunnel,
                     primary_tunnel,
-                    replay_budget_snapshot(),
+                    self.replay_budget_snapshot(),
                 );
                 self.finish_replay_budget();
             }
@@ -1138,6 +1189,9 @@ impl RetryCopy {
         let silence_timer = tokio::time::sleep(SILENCE_REPLAY_DELAY);
         tokio::pin!(silence_timer);
         let mut silence_armed = false;
+        let race_timer = tokio::time::sleep(RACING_MAX_DURATION);
+        tokio::pin!(race_timer);
+        let mut race_armed = false;
         loop {
             // The race reader resolves the replay on its own (primary
             // win / secondary failure): pick up the resolution —
@@ -1146,6 +1200,7 @@ impl RetryCopy {
             // the next wakeup.
             self.check_replay_resolution(tunnel_id);
             let armed = self.silence.phase == SilencePhase::Armed;
+            let racing = self.silence.phase == SilencePhase::Racing;
             let mut spawn_dial = false;
             tokio::select! {
                 res = &mut a_to_b, if !a_done => {
@@ -1191,9 +1246,21 @@ impl RetryCopy {
                 res = dial_set.join_next(), if !dial_set.is_empty() => {
                     self.on_dial_task_done(res, &mut secondary_tx, tunnel_id);
                 }
+                () = race_timer.as_mut(), if race_armed && racing => {
+                    self.on_race_timeout(tunnel_id);
+                }
             }
             if spawn_dial {
                 self.spawn_silence_dial(tunnel_id, &mut dial_set);
+            }
+            // Arm the race deadline once, when the secondary leg is
+            // handed to the reader. It is never reset by relay
+            // activity, so client traffic cannot extend it.
+            if self.silence.phase == SilencePhase::Racing && !race_armed {
+                race_armed = true;
+                race_timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + RACING_MAX_DURATION);
             }
         }
     }
@@ -1457,9 +1524,6 @@ where
         .as_ref()
         .map_or(Vec::new(), |ctx| ctx.seed_prefix.clone());
     let seed_len = seed.len();
-    // The silence replay draws from the global bucket: one primary
-    // request per refill token.
-    replay_budget_note_primary_request();
     // Owned dial context for a post-send replay (see
     // `owned_replay_dial_ctx`): the silence replay dials from a
     // spawned task, where the handler's borrows do not live.
@@ -1467,6 +1531,9 @@ where
     let dial_ctx = retry
         .as_ref()
         .map(|ctx| owned_replay_dial_ctx(ctx, request_id, started_at));
+    // The silence replay draws from the shared and per-source bucket:
+    // one primary request per refill token.
+    replay_budget_note_primary_request(dial_ctx.as_ref().and_then(|ctx| ctx.peer_ip));
     let mut state = RetryCopy {
         activity: Arc::new(RelayActivity::new(dial_ctx.is_some())),
         client_bytes: Arc::new(AtomicU64::new(0)),
@@ -1624,7 +1691,10 @@ where
 ///
 /// Connections share the process-wide [`MAX_PROXY_CONCURRENT_CONNS`]
 /// budget with [`run_http_listener`]: once it is exhausted, new
-/// connections wait for a slot instead of being accepted.
+/// connections wait for a slot instead of being accepted. Each source
+/// IP is additionally capped at the daemon fair share (256 concurrent
+/// sessions); an over-cap connection is closed without taking a global
+/// permit.
 pub async fn run_socks5_listener(
     listener: tokio::net::TcpListener,
     router: Arc<dyn TunnelRouter>,
@@ -1639,6 +1709,10 @@ pub async fn run_socks5_listener(
             }
         };
         set_client_nodelay(&stream, peer_addr);
+        let Some(ip_slot) = Arc::clone(&SHARED_PROXY_IP_TRACKER).try_acquire(peer_addr.ip()) else {
+            tracing::debug!("SOCKS5 helper per-source-IP cap reached for {}", peer_addr);
+            continue;
+        };
         let Ok(permit) = Arc::clone(&SHARED_PROXY_CONN_SEM).acquire_owned().await else {
             break;
         };
@@ -1647,6 +1721,7 @@ pub async fn run_socks5_listener(
         let router_clone = Arc::clone(&router);
         tokio::spawn(async move {
             let _permit = permit;
+            let _ip_slot = ip_slot;
             if let Err(e) = handle_socks5_with_addrs(stream, router_clone, local_ip, peer_ip).await
             {
                 tracing::debug!("SOCKS5 client {} disconnected: {:?}", peer_addr, e);
@@ -1660,7 +1735,10 @@ pub async fn run_socks5_listener(
 ///
 /// Connections share the process-wide [`MAX_PROXY_CONCURRENT_CONNS`]
 /// budget with [`run_socks5_listener`]: once it is exhausted, new
-/// connections wait for a slot instead of being accepted.
+/// connections wait for a slot instead of being accepted. Each source
+/// IP is additionally capped at the daemon fair share (256 concurrent
+/// sessions); an over-cap connection is closed without taking a global
+/// permit.
 pub async fn run_http_listener(
     listener: tokio::net::TcpListener,
     router: Arc<dyn TunnelRouter>,
@@ -1675,6 +1753,10 @@ pub async fn run_http_listener(
             }
         };
         set_client_nodelay(&stream, peer_addr);
+        let Some(ip_slot) = Arc::clone(&SHARED_PROXY_IP_TRACKER).try_acquire(peer_addr.ip()) else {
+            tracing::debug!("HTTP helper per-source-IP cap reached for {}", peer_addr);
+            continue;
+        };
         let Ok(permit) = Arc::clone(&SHARED_PROXY_CONN_SEM).acquire_owned().await else {
             break;
         };
@@ -1682,6 +1764,7 @@ pub async fn run_http_listener(
         let peer_ip = Some(peer_addr.ip());
         tokio::spawn(async move {
             let _permit = permit;
+            let _ip_slot = ip_slot;
             if let Err(e) = handle_http_with_peer(stream, router_clone, peer_ip).await {
                 tracing::debug!("HTTP proxy client {} disconnected: {:?}", peer_addr, e);
             }

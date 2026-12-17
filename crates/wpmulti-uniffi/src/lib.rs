@@ -30,6 +30,12 @@ uniffi::setup_scaffolding!();
 /// Maximum tunnels the phone engine is allowed to keep active at once.
 const MAX_ACTIVE_TUNNELS_PHONE: usize = 8;
 
+/// Maximum health-check handshake attempts per probe pass on a phone
+/// (audit run-1 #54): the default is 1, and a hostile config could
+/// otherwise make start() wait for an unbounded sequence of probe
+/// timeouts and backoffs.
+const MAX_PROBE_ATTEMPTS_PHONE: usize = 3;
+
 /// A WireGuard tunnel configuration, as text, with its tunnel ID.
 ///
 /// The ID cannot be derived from the `.conf` text (WireGuard configs
@@ -374,6 +380,10 @@ fn apply_phone_defaults(config: &mut MainConfig) {
     config.per_tunnel.enabled = false;
     config.admin.enabled = false;
     config.health_check.probe_concurrency = config.health_check.probe_concurrency.clamp(2, 4);
+    config.health_check.probe_attempts = config
+        .health_check
+        .probe_attempts
+        .clamp(1, MAX_PROBE_ATTEMPTS_PHONE);
 }
 
 fn parse_tunnel_confs(
@@ -1146,6 +1156,22 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_defaults_clamp_probe_attempts() {
+        let mut config = MainConfig::from_toml_str("[health_check]\nprobe_attempts = 1000000\n")
+            .expect("minimal config must parse");
+        apply_phone_defaults(&mut config);
+        assert_eq!(
+            config.health_check.probe_attempts, MAX_PROBE_ATTEMPTS_PHONE,
+            "hostile probe_attempts must be clamped to the phone bound"
+        );
+
+        let mut config = MainConfig::default();
+        config.health_check.probe_attempts = 1;
+        apply_phone_defaults(&mut config);
+        assert_eq!(config.health_check.probe_attempts, 1);
+    }
 
     /// Attach the socketpair fd standing in for Android's TUN fd.
     async fn attach_test_tun(engine: &Engine) {
