@@ -133,6 +133,14 @@ impl TunnelHealthTracker {
     /// without a trial slot (`Untested`/`Healthy`), and `None` when traffic
     /// must not be routed (`Dead`, `Unhealthy` in cooldown, or a `HalfOpen`
     /// trial already in flight).
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "read-then-write health check keeps the state lock scope explicit; both guards are short-lived"
+    )]
+    #[allow(
+        clippy::if_then_some_else_none,
+        reason = "the branch also mutates the tracker state before returning Some(true)"
+    )]
     pub fn try_claim_routable(&self) -> Option<bool> {
         {
             let state = self.state.read();
@@ -372,7 +380,7 @@ struct ProbeTrialRelease {
 }
 
 impl ProbeTrialRelease {
-    fn new(health: Arc<TunnelHealthTracker>, claimed: bool) -> Self {
+    const fn new(health: Arc<TunnelHealthTracker>, claimed: bool) -> Self {
         Self {
             health,
             claimed,
@@ -382,7 +390,7 @@ impl ProbeTrialRelease {
 
     /// The probe reached a verdict that was already recorded on the
     /// tracker (success or failure); Drop must not release the slot.
-    fn resolve(&mut self) {
+    const fn resolve(&mut self) {
         self.resolved = true;
     }
 }

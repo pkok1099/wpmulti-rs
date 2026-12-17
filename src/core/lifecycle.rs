@@ -95,7 +95,7 @@ struct TrialLease {
 }
 
 impl TrialLease {
-    fn new(health: Option<Arc<TunnelHealthTracker>>, owned: bool) -> Self {
+    const fn new(health: Option<Arc<TunnelHealthTracker>>, owned: bool) -> Self {
         Self {
             health,
             owned,
@@ -1383,6 +1383,10 @@ impl LifecycleController {
     /// Get an active tunnel handle or dynamically boot/resume it on demand.
     ///
     /// Returns both the [`ActiveTunnel`] and a fresh [`TunnelConnGuard`].
+    #[allow(
+        clippy::too_many_lines,
+        reason = "activation path serializes boot, resume, disable checks and trial ownership in one lock scope"
+    )]
     pub async fn get_or_activate(
         &self,
         id: &str,
@@ -1521,6 +1525,10 @@ impl LifecycleController {
     }
 
     /// Explicitly activate a tunnel without returning a connection guard (e.g. for Eager tunnels).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "activation path carries boot, VPN route attach, disable race checks and cleanup"
+    )]
     pub async fn activate_tunnel(&self, id: &str) -> Result<Arc<ActiveTunnel>, CoreError> {
         let entry = self
             .registry
@@ -2073,7 +2081,7 @@ impl LifecycleController {
                 idle_secs,
                 close_after
             );
-            if let Err(e) = self.close_idle_suspended_tunnel(&entry).await {
+            if let Err(e) = self.close_idle_suspended_tunnel(entry).await {
                 tracing::warn!("Failed to close tunnel '{}': {e}", entry.id);
             }
         }

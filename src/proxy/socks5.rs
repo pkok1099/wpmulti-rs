@@ -1101,14 +1101,14 @@ async fn forward_client_udp_datagram(
     }
     match target_addr {
         TargetAddr::Ip(addr) => {
-            if !is_forbidden_destination_ip(addr.ip()) {
+            if is_forbidden_destination_ip(addr.ip()) {
+                false
+            } else {
                 // Record the destination before sending, so the reply
                 // can be checked against it (see `ExpectedUdpReplies`).
                 ctx.expected.note_sent(addr, payload);
                 let _ = ctx.virtual_udp.send_to(payload, addr).await;
                 true
-            } else {
-                false
             }
         }
         TargetAddr::Domain(dom, port) => {
@@ -1332,6 +1332,14 @@ async fn run_udp_relay_loop<S: AsyncRead + Unpin>(
 
 /// [`run_udp_relay_loop`] with an explicit idle timeout, so tests can exercise
 /// idle teardown without waiting the production five minutes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "testable relay loop mirrors run_udp_relay_loop plus an explicit idle timeout"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "single relay loop handles both directions, idle timeout, client-source binding and expected-reply validation"
+)]
 async fn run_udp_relay_loop_with_timeout<S: AsyncRead + Unpin>(
     control_stream: &mut S,
     relay_socket: tokio::net::UdpSocket,

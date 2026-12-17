@@ -24,7 +24,8 @@ use crate::core::lifecycle::{
 use crate::core::registry::{ActiveTunnel, TunnelEntry, TunnelRegistry};
 use crate::core::selection::{WarmList, dormant_jitter_ms, score_entry};
 use crate::proxy::router::{
-    AuthChecker, SHARED_FAILED_AUTH_LIMITER, constant_time_eq_str, credentials_match,
+    AuthChecker, SHARED_FAILED_AUTH_LIMITER, auth_credential_scope, constant_time_eq_str,
+    credentials_match, tunnel_auth_scope,
 };
 use crate::proxy::{
     DynStream, PoolKeyword, ProxyAuthError, ProxyTunnelTarget, ProxyUdpSocket, TunnelRouter,
@@ -58,7 +59,7 @@ struct TrialSlotGuard {
 }
 
 impl TrialSlotGuard {
-    fn new(health: Arc<TunnelHealthTracker>, claimed: bool) -> Self {
+    const fn new(health: Arc<TunnelHealthTracker>, claimed: bool) -> Self {
         Self {
             health,
             claimed,
@@ -68,7 +69,7 @@ impl TrialSlotGuard {
 
     /// Stop automatic release and report whether this lease owned the
     /// slot (the target being built now owns it).
-    fn disarm(&mut self) -> bool {
+    const fn disarm(&mut self) -> bool {
         self.armed = false;
         self.claimed
     }
@@ -872,6 +873,19 @@ pub(crate) fn escape_log_value(value: &str) -> String {
     out
 }
 
+/// Candidates still eligible for a selector after `failed` IDs were tried.
+fn candidates_excluding(
+    allowed: Option<&[String]>,
+    all_ids: &[String],
+    failed: &[String],
+) -> Vec<String> {
+    allowed
+        .map_or_else(|| all_ids.to_vec(), ToOwned::to_owned)
+        .into_iter()
+        .filter(|id| !failed.contains(id))
+        .collect()
+}
+
 fn resolve_selector(
     router: &MultiTenantRouter,
     selector: &TunnelSelector,
@@ -956,51 +970,6 @@ fn resolve_selector(
     }
 }
 
-/// The authoritative per-tunnel credential check rejected `target_id`:
-/// charge the source IP's record for this tunnel only.
-/// Candidates still eligible for a selector after `failed` IDs were tried.
-fn candidates_excluding(
-    allowed: Option<&[String]>,
-    all_ids: &[String],
-    failed: &[String],
-) -> Vec<String> {
-    allowed
-        .map_or_else(|| all_ids.to_vec(), ToOwned::to_owned)
-        .into_iter()
-        .filter(|id| !failed.contains(id))
-        .collect()
-}
-
-fn note_selection_auth_failure(
-    peer_ip: Option<IpAddr>,
-    credentials: Option<(&str, &str)>,
-    target_id: &str,
-) {
-    let (Some(ip), Some(_)) = (peer_ip, credentials) else {
-        return;
-    };
-    SHARED_FAILED_AUTH_LIMITER
-        .note_failure_scoped(ip, &crate::proxy::router::tunnel_auth_scope(target_id));
-}
-
-/// The authoritative per-tunnel credential check passed for `target_id`:
-/// clear only this tunnel's failure record and the presented username's
-/// auth-time record. Failures recorded against another tunnel/username must
-/// not be wiped by this success.
-fn note_selection_auth_success(
-    peer_ip: Option<IpAddr>,
-    credentials: Option<(&str, &str)>,
-    target_id: &str,
-) {
-    let (Some(ip), Some((username, _))) = (peer_ip, credentials) else {
-        return;
-    };
-    SHARED_FAILED_AUTH_LIMITER
-        .note_success_scoped(ip, &crate::proxy::router::tunnel_auth_scope(target_id));
-    SHARED_FAILED_AUTH_LIMITER
-        .note_success_scoped(ip, &crate::proxy::router::auth_credential_scope(username));
-}
-
 impl TunnelRouter for MultiTenantRouter {
     fn authenticate(
         &self,
@@ -1024,6 +993,20 @@ impl TunnelRouter for MultiTenantRouter {
     /// own override password is enforced in `select_tunnel_for_peer`.
     fn defers_credential_check(&self, selector: &TunnelSelector) -> bool {
         self.auth_mode == AuthMode::PerTunnel && !matches!(selector, TunnelSelector::ById(_))
+    }
+
+    fn failed_auth_scope(&self, username: &str) -> String {
+        match self.auth_mode {
+            AuthMode::Global => "global".to_string(),
+            AuthMode::PerTunnel => {
+                if self.per_tunnel_passwords.read().contains_key(username) {
+                    tunnel_auth_scope(username)
+                } else {
+                    "global".to_string()
+                }
+            }
+            AuthMode::None => auth_credential_scope(username),
+        }
     }
 
     fn select_tunnel<'a>(
@@ -1085,32 +1068,32 @@ impl TunnelRouter for MultiTenantRouter {
                 });
 
                 // Enforce the resolved tunnel's password before activating
-                // it: in PerTunnel mode a tag/keyword/default-pool selector
-                // must not open a password-protected tunnel with the global
-                // password (audit run-1,
-                // `proxy.auth.per-tunnel-password-bypass-via-tag-selector`).
-                // `authenticate` accepted the credentials only
-                // provisionally; this is the authoritative check, and a
-                // failure here is terminal — failing over to another tunnel
-                // with the same credentials would route the client to a
-                // tunnel it did not select. The error names no tunnel id,
-                // so a keyword selector cannot leak which tunnel was picked.
+                // it, reserving an in-flight attempt slot atomically so
+                // concurrent guesses cannot bypass the threshold (audit
+                // run-1 #45/#40). A pool/tag/keyword selector may draw a
+                // tunnel this client cannot open: skip it and try the next
+                // candidate; ById stays terminal. The error names no tunnel.
+                let auth_scope = tunnel_auth_scope(&target_id);
+                let mut auth_guard = if let (Some(ip), Some(_)) = (peer_ip, credentials) {
+                    let Some(guard) = SHARED_FAILED_AUTH_LIMITER.reserve_attempt(ip, &auth_scope)
+                    else {
+                        drop(trial_slot);
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "too many failed authentication attempts",
+                        ));
+                    };
+                    Some(guard)
+                } else {
+                    None
+                };
                 if self
                     .verify_chosen_tunnel_password(&target_id, credentials)
                     .is_err()
                 {
-                    // This rejection is a real wrong-password verdict, so it
-                    // must count against the source IP exactly like an
-                    // auth-time failure: the auth-time success was only
-                    // provisional for this selector (no `note_success`), and
-                    // without this record the per-tunnel password is
-                    // brute-forceable with unlimited, self-resetting guesses
-                    // (audit run-2,
-                    // `proxy.auth.per-tunnel-selection-check-unrate-limited`).
-                    // Only a presented credential is a guess; `None` keeps
-                    // the limiter's "anonymous requests are not counted"
-                    // rule.
-                    note_selection_auth_failure(peer_ip, credentials, &target_id);
+                    if let Some(guard) = auth_guard.take() {
+                        guard.fail();
+                    }
                     // The trial slot was claimed during selection
                     // (`resolve_selector`, including the ById arm); this
                     // path returns before any `GuardedTunnelTarget`
@@ -1141,7 +1124,13 @@ impl TunnelRouter for MultiTenantRouter {
                     return Err(last_err.take().unwrap_or_else(denied));
                 }
 
-                note_selection_auth_success(peer_ip, credentials, &target_id);
+                if let Some(guard) = auth_guard.take() {
+                    guard.succeed();
+                }
+                if let (Some(ip), Some((username, _))) = (peer_ip, credentials) {
+                    SHARED_FAILED_AUTH_LIMITER
+                        .note_success_scoped(ip, &self.failed_auth_scope(username));
+                }
 
                 match self.lifecycle.get_or_activate(&target_id).await {
                     Ok((active_tunnel, conn_guard)) => {
@@ -1149,7 +1138,7 @@ impl TunnelRouter for MultiTenantRouter {
                         // will be constructed after the loop.
                         let trial_owned = trial_slot
                             .as_mut()
-                            .map_or(selection.trial_claimed, |lease| lease.disarm());
+                            .map_or(selection.trial_claimed, TrialSlotGuard::disarm);
                         chosen = Some((target_id, active_tunnel, conn_guard, trial_owned));
                         break;
                     }
@@ -1555,10 +1544,9 @@ mod tests {
         assert!(!tracker.can_route());
 
         // A disarmed guard transfers ownership and must not release.
-        {
-            let mut guard = TrialSlotGuard::new(Arc::clone(&tracker), true);
-            assert!(guard.disarm());
-        }
+        let mut guard = TrialSlotGuard::new(Arc::clone(&tracker), true);
+        assert!(guard.disarm());
+        drop(guard);
         assert!(!tracker.can_route());
 
         // Cancellation path: a claimed guard dropped before transfer

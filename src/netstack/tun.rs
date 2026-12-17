@@ -463,7 +463,7 @@ impl FlowTable {
     /// for one local endpoint get rewritten and delivered to the other
     /// (audit run-1, #71). The colliding flow is refused instead.
     pub fn insert(&mut self, key: FlowKey, route: FlowRoute) -> bool {
-        let new_nat_key = (route.nat_src != route.orig_src).then(|| FlowKey {
+        let new_nat_key = (route.nat_src != route.orig_src).then_some(FlowKey {
             src: route.nat_src,
             ..key
         });
@@ -479,7 +479,8 @@ impl FlowTable {
                 // its reverse binding) so a stale index entry does not
                 // block a new flow from claiming the NAT five-tuple.
                 self.remove(&owner);
-            } else if self.entries.contains_key(&owner) {
+            }
+            if !owner_expired && self.entries.contains_key(&owner) {
                 return false;
             }
         }

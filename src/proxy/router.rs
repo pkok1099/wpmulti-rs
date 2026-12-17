@@ -2761,7 +2761,7 @@ struct FailedAuthState {
 }
 
 impl FailedAuthState {
-    fn new(now: Instant) -> Self {
+    const fn new(now: Instant) -> Self {
         Self {
             failures: 0,
             window_start: now,
@@ -2770,7 +2770,7 @@ impl FailedAuthState {
         }
     }
 
-    fn is_idle(&self) -> bool {
+    const fn is_idle(&self) -> bool {
         self.failures == 0 && self.in_flight == 0 && self.blocked_until.is_none()
     }
 
@@ -2788,6 +2788,8 @@ impl FailedAuthState {
         } else if now.saturating_duration_since(self.window_start) >= window {
             self.failures = 0;
             self.window_start = now;
+        } else {
+            // Within the window: keep accumulated failures.
         }
         self.failures.saturating_add(self.in_flight) < max_failures
     }
@@ -2952,11 +2954,26 @@ impl FailedAuthLimiter {
     /// This replaces the racy `is_blocked(ip)` + verify + `note_failure`
     /// sequence: a burst of concurrent connections can now claim at most the
     /// remaining budget before any of them verifies (audit run-1 #45).
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "both budget reservations must happen atomically under the single limiter mutex"
+    )]
     pub fn reserve_attempt(&self, ip: IpAddr, scope: &str) -> Option<FailedAuthAttemptGuard<'_>> {
         let now = Instant::now();
         let mut state = self.state.lock();
         self.prune_and_bound(&mut state.by_ip, now);
         self.prune_and_bound_scopes(&mut state.by_scope, now);
+        // An IP blocked on any scope is refused at auth time; otherwise a
+        // source blocked while guessing one tunnel's password could still
+        // start sessions on another. Scope-specific failures still only
+        // affect their own credential budget.
+        if state
+            .by_ip
+            .get(&ip)
+            .is_some_and(|scopes| scopes.values().any(|entry| entry.is_blocked(now)))
+        {
+            return None;
+        }
 
         let scope_ok = {
             let entry = state
@@ -3098,6 +3115,8 @@ impl FailedAuthLimiter {
                 } else if now.saturating_duration_since(entry.window_start) >= self.window {
                     entry.failures = 0;
                     entry.window_start = now;
+                } else {
+                    // Within the window: keep accumulated failures.
                 }
                 entry.failures = entry.failures.saturating_add(1);
                 let newly_blocked = entry.failures >= self.max_failures;
@@ -3127,6 +3146,8 @@ impl FailedAuthLimiter {
                 } else if now.saturating_duration_since(entry.window_start) >= self.window {
                     entry.failures = 0;
                     entry.window_start = now;
+                } else {
+                    // Within the window: keep accumulated failures.
                 }
                 entry.failures = entry.failures.saturating_add(1);
                 let newly_blocked = entry.failures >= self.max_scope_failures;

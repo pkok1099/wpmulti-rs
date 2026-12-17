@@ -281,3 +281,59 @@ connection budget (daemon listeners already have per-source caps), #40
 limiter is per-source-IP (rotating source addresses can still probe a shared
 password), #45 concurrent auth attempts can pass the check before failures are
 recorded, plus the low-severity items #54-#72 not all addressed.
+
+## 2026-12-18 — Security audit run-1 remediation, batch 3 (parallel worktrees, remaining mediums + lows)
+
+Parallel work in five git worktrees (each agent committed; integrated here):
+
+- **#35**: public SOCKS5/HTTP helper listeners now enforce a per-source-IP
+  connection cap (256) before taking the global permit; daemon listeners
+  already had the cap.
+- **#54**: phone defaults clamp `health_check.probe_attempts` to 1..=3.
+- **#55**: already fixed by the shared per-endpoint DoH `LocalTcpStack`.
+- **#56**: skipped/broken tunnel-config warnings escape control characters
+  before writing to stderr.
+- **#57/#58/#59/#62/#70**: HalfOpen trial slots: prober claims/releases via
+  `try_claim_probe`/`ProbeTrialRelease`; `TrialLease` ownership controls drop
+  release; SOCKS5 UDP bind holds the trial until first datagram verdict;
+  ById/dedicated selectors enforce health and trial gates; `TrialSlotGuard`
+  releases on selection cancellation. Verified by new health/lifecycle/router
+  tests.
+- **#60/#61**: `close_tunnel` rechecks live connections under the activation
+  lock; idle-close rechecks suspended state + no active conns; disable path
+  rechecks after boot/resume and config apply handles `Activating` disabled
+  tunnels.
+- **#64**: DNS snoop validates a response (server, question, parse) before
+  consuming the pending query; malformed/expired pending entries no longer
+  suppress learning.
+- **#65**: silence-replay budget has per-source-IP token/concurrency sub-caps
+  and a fixed 5 s Racing phase cap; a failed per-session token claim spends no
+  budget token.
+- **#66**: SOCKS5 UDP association refreshes its idle deadline only for valid
+  client datagrams / forwarded replies, not rejected packets.
+- **#67**: config saves are atomic (sibling temp + fsync + rename) only; the
+  unsafe in-place fallback was removed and saves fail closed when the parent
+  directory is not writable.
+- **#68/#69**: `start_inner` holds `config_apply_lock` across the config
+  snapshot and listener bind so a racing POST /config cannot be skipped.
+- **#71**: FlowTable refuses NAT reverse-index collisions and remove()
+  deletes reverse entries only when they still map to the removed key.
+- **#72**: TUI save no longer does a local read-modify-write; persistence is
+  only through the daemon's locked POST /config.
+- **#40/#45** integrator: `MultiTenantRouter::failed_auth_scope` maps
+  users/passwords to server-derived scopes; selection-time verification
+  reserves an attempt via `FailedAuthLimiter::reserve_attempt` and converts it
+  to fail/succeed, so a burst of concurrent guesses or rotating source IPs
+  cannot exceed the threshold (per-IP block on any scope still refuses at
+  auth time).
+
+Verification: `cargo fmt --check`, clippy all-targets `-D warnings` 0, nextest
+667 tests (new tests from agents), uniffi 19, release build OK (run after
+integration).
+
+Remaining from the audit report: #16 shared front DNS cache across tunnels
+(deliberate operator reversal from 2026-12-16; not changed). Low findings
+#54-#72 are addressed except the explicit residual notes above (#61 narrow
+disable/activation ordering race, #67 config dir must be writable, #72 TUI
+persistence depends on daemon `config_path`, #35 helper per-IP cap 256 with a
+shared `None` bucket for callers that omit a peer IP).
