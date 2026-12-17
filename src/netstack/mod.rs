@@ -17,10 +17,10 @@ pub use bridge::{
     DEFAULT_MTU, MAX_DRAIN_BATCH_SIZE, VirtualTunBridge,
 };
 pub use dns::{
-    DnsError, DnsLruCache, InTunnelDnsResolver, QueryType, build_query, build_response,
-    parse_response,
+    DnsCacheHit, DnsError, DnsLruCache, FRONT_DNS_CACHE_CAPACITY, InTunnelDnsResolver, QueryType,
+    build_query, build_response, front_dns_cache_key, parse_response,
 };
-pub use doh::{DohClient, DohError, DohTcpConnector};
+pub use doh::{DOH_CACHE_SCOPE, DohClient, DohError, DohTcpConnector};
 pub use local::LocalTcpStack;
 pub use stack::{
     DEFAULT_CONNECT_TIMEOUT, StackDnsConfig, StackInner, TCP_RX_BUF_SIZE, TCP_TX_BUF_SIZE,

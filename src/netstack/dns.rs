@@ -299,6 +299,37 @@ struct DnsCacheEntry {
     ips: Vec<IpAddr>,
     expires_at: Instant,
     last_accessed: AtomicU64,
+    /// Negative (empty/NODATA) answer, served only through
+    /// [`DnsLruCache::get_hit`]; [`DnsLruCache::get`] hides it so
+    /// proxy callers never receive an empty address list as success.
+    negative: bool,
+}
+
+/// One front-cache hit: addresses (empty for a negative answer), the
+/// remaining TTL in whole seconds (at least 1 while fresh), and
+/// whether the entry is a negative answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsCacheHit {
+    pub ips: Vec<IpAddr>,
+    pub ttl_secs: u32,
+    pub negative: bool,
+}
+
+/// Capacity of the shared front DNS cache owned by the lifecycle /
+/// engine, in front of tunnel selection.
+pub const FRONT_DNS_CACHE_CAPACITY: usize = 2048;
+
+/// Cache key for the shared front DNS cache.
+///
+/// The key carries the
+/// upstream/resolver `scope` (e.g. the DoH provider or the plain DNS
+/// server address), the query type, and the normalized domain — never
+/// a tunnel identity, so an answer learned through one tunnel is
+/// reusable through any other tunnel using the same upstream scope,
+/// while different upstream policies never mix.
+pub fn front_dns_cache_key(scope: &str, domain: &str, qtype: QueryType) -> String {
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    format!("front|{scope}|{}|{domain}", qtype as u16)
 }
 
 /// Cloneable DNS result shared by concurrent lookups of the same domain
@@ -413,25 +444,40 @@ impl DnsLruCache {
     }
 
     pub fn get(&self, domain: &str) -> Option<Vec<IpAddr>> {
-        let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        let now = Instant::now();
+        self.get_hit(domain)
+            .filter(|hit| !hit.negative)
+            .map(|hit| hit.ips)
+    }
 
+    /// Fresh entry for `key`, positive or negative, with its
+    /// remaining TTL. Expired entries are removed and reported as a
+    /// miss: an expired answer is never served as fresh.
+    pub fn get_hit(&self, key: &str) -> Option<DnsCacheHit> {
+        let key = key.trim().trim_end_matches('.').to_ascii_lowercase();
+        let now = Instant::now();
         let (cached, has_expired) = {
             let entries = self.entries.read();
             match entries.get(&key) {
                 Some(entry) if now < entry.expires_at => {
                     let access_time = self.access_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     entry.last_accessed.store(access_time, Ordering::Relaxed);
-                    (Some(entry.ips.clone()), false)
+                    let remaining = entry.expires_at.duration_since(now).as_secs();
+                    (
+                        Some(DnsCacheHit {
+                            ips: entry.ips.clone(),
+                            ttl_secs: u32::try_from(remaining.max(1)).unwrap_or(u32::MAX),
+                            negative: entry.negative,
+                        }),
+                        false,
+                    )
                 }
                 Some(_) => (None, true),
                 None => (None, false),
             }
         };
-        if let Some(ips) = cached {
-            return Some(ips);
+        if cached.is_some() {
+            return cached;
         }
-
         if has_expired {
             let mut entries = self.entries.write();
             if let Some(entry) = entries.get(&key)
@@ -444,21 +490,44 @@ impl DnsLruCache {
     }
 
     pub fn insert(&self, domain: &str, ips: Vec<IpAddr>, ttl_secs: u32) {
-        if self.capacity == 0 || ips.is_empty() {
+        if ips.is_empty() {
+            return;
+        }
+        let ttl = Duration::from_secs(u64::from(ttl_secs)).clamp(self.min_ttl, self.max_ttl);
+        self.insert_entry(domain, ips, ttl, false);
+    }
+
+    /// Insert honoring the upstream TTL exactly (no 60 s floor),
+    /// capped at 24 h. The front cache uses this so a short-TTL
+    /// answer is never served past the lifetime its upstream gave it.
+    pub fn insert_exact(&self, key: &str, ips: Vec<IpAddr>, ttl_secs: u32) {
+        if ips.is_empty() {
+            return;
+        }
+        let ttl = Duration::from_secs(u64::from(ttl_secs)).min(self.max_ttl);
+        self.insert_entry(key, ips, ttl, false);
+    }
+
+    /// Cache a negative (empty) answer for at most 30 s, so a domain
+    /// with no A/AAAA record is not re-queried upstream on every
+    /// lookup, while a record that appears soon after is picked up
+    /// quickly.
+    pub fn insert_negative(&self, key: &str, ttl_secs: u32) {
+        let ttl = Duration::from_secs(u64::from(ttl_secs.min(30)));
+        self.insert_entry(key, Vec::new(), ttl, true);
+    }
+
+    fn insert_entry(&self, domain: &str, ips: Vec<IpAddr>, ttl: Duration, negative: bool) {
+        if self.capacity == 0 {
             return;
         }
         let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        let ttl = Duration::from_secs(u64::from(ttl_secs)).clamp(self.min_ttl, self.max_ttl);
         let expires_at = Instant::now() + ttl;
-
         let access_time = self.access_counter.fetch_add(1, Ordering::Relaxed) + 1;
-
         let mut entries = self.entries.write();
-
         if entries.len() >= self.capacity && !entries.contains_key(&key) {
             let now = Instant::now();
             entries.retain(|_, v| now < v.expires_at);
-
             if entries.len() >= self.capacity
                 && let Some(lru_key) = entries
                     .iter()
@@ -468,13 +537,13 @@ impl DnsLruCache {
                 entries.remove(&lru_key);
             }
         }
-
         entries.insert(
             key,
             DnsCacheEntry {
                 ips,
                 expires_at,
                 last_accessed: AtomicU64::new(access_time),
+                negative,
             },
         );
     }
@@ -510,14 +579,12 @@ fn build_fallback_servers(fallback: SocketAddr) -> Vec<SocketAddr> {
 /// DNS servers (see [`Self::cache_key`]), so a shared cache never
 /// serves one tunnel's DNS answer to a resolver with different
 /// upstreams; host-fallback answers live under a separate `host|`
-/// namespace. The daemon no longer shares a cache across tunnels:
-/// each tunnel's resolver gets its own cache, so a resolution learned
-/// through one tunnel can never be served to — and timed by — another
-/// tunnel's clients (audit run-3 #4, shared-cache timing oracle).
-/// The cost is one upstream query per tunnel for the same domain
-/// instead of one daemon-wide, and round-robin across many tunnels
-/// re-resolves more often (each tunnel's cache goes cold between its
-/// turns).
+/// namespace. The lifecycle now hands every tunnel boot the same
+/// shared front cache (the operator deliberately reversed the audit
+/// run-3 #4 per-tunnel separation so answers are reusable across
+/// tunnels); upstream-scope keying is the mitigation that keeps
+/// split-horizon answers apart, and the timing-oracle exposure that
+/// separation prevented is accepted for this single-user engine.
 #[derive(Debug)]
 pub struct InTunnelDnsResolver {
     has_configured_dns: bool,

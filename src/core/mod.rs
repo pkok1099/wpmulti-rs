@@ -280,6 +280,13 @@ impl TunnelManager {
         &self.lifecycle
     }
 
+    /// The shared front DNS cache, in front of tunnel selection.
+    /// Injected into the TUN endpoint and the DoH client so all DNS
+    /// paths share one cache for the manager's lifetime.
+    pub fn front_dns_cache(&self) -> Arc<crate::netstack::DnsLruCache> {
+        self.lifecycle.front_dns_cache()
+    }
+
     /// Enable or disable VPN mode on the lifecycle: newly booted
     /// tunnels use the shared TUN endpoint instead of the smoltcp
     /// bridge. Tunnels already active are migrated by

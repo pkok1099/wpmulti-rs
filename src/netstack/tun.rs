@@ -35,18 +35,23 @@
 //!   routed to a tunnel whose address differs, the dispatcher rewrites
 //!   the source (fixing IPv4/TCP/UDP checksums) and the return
 //!   packet's destination is rewritten back before it re-enters TUN.
-//! * DNS is routed, not answered — unless DoH is on. A UDP packet to
-//!   port 53 is an ordinary UDP flow: it follows the flow table /
-//!   AllowedIPs like any other packet and is answered by the peer's
-//!   resolver. With a [`DnsResolver`] installed (DoH), A/AAAA queries
-//!   are instead answered locally from the resolver and never enter a
-//!   tunnel; anything the resolver transiently cannot answer is
+//! * DNS is answered from the shared front cache when possible. The
+//!   cache sits in front of tunnel selection, keyed by upstream scope
+//!   (DoH provider, or plain DNS server address) + domain + type —
+//!   never by tunnel — so an answer learned through one tunnel is
+//!   served locally for the next identical query whichever tunnel
+//!   would have carried it. On a miss with a [`DnsResolver`]
+//!   installed (DoH), A/AAAA queries are answered by the resolver
+//!   (its TLS connection still rides a tunnel) and stored in the
+//!   front cache; anything the resolver transiently cannot answer is
 //!   forwarded as plain DNS, so a transient DoH failure never
 //!   black-holes a lookup — but a TLS failure fails closed and the
-//!   query is dropped rather than downgraded to plaintext. The
-//!   dispatcher also snoops queries and answers (`DnsSnoop`) to learn
-//!   which IPs belong to which domain, so domain rules can pin later
-//!   flows to a chosen tunnel.
+//!   query is dropped rather than downgraded to plaintext. On a miss
+//!   without DoH, the query is routed as an ordinary UDP flow and
+//!   the snooped answer (`DnsSnoop`) is learned into the front cache
+//!   under the plain server's scope, so the repeat query is a local
+//!   hit. The snooper also learns which IPs belong to which domain,
+//!   so domain rules can pin later flows to a chosen tunnel.
 //! * IPv6 extension headers are not parsed: ports are read at the fixed
 //!   offset 40. Packets with extension headers still route correctly by
 //!   destination address; only their flow key may carry wrong ports.
@@ -75,7 +80,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use zerocopy::IntoBytes;
 
 use crate::netstack::DEFAULT_CHANNEL_CAPACITY;
-use crate::netstack::dns::QueryType;
+use crate::netstack::dns::{DnsLruCache, FRONT_DNS_CACHE_CAPACITY, QueryType, front_dns_cache_key};
+use crate::netstack::doh::DOH_CACHE_SCOPE;
 
 /// Idle time after which a flow-table entry is dropped and the next
 /// packet of that flow is re-routed by `AllowedIPs`.
@@ -640,7 +646,13 @@ impl DnsSnoop {
     /// addresses for the domain the matching query asked about.
     /// `tunnel_id` is the tunnel the answer arrived via, recorded on
     /// each learned entry for routing attribution.
-    fn note_response(&mut self, key: &FlowKey, payload: &[u8], tunnel_id: &str) {
+    fn note_response(
+        &mut self,
+        key: &FlowKey,
+        payload: &[u8],
+        tunnel_id: &str,
+        front_cache: &DnsLruCache,
+    ) {
         if key.proto != PROTO_UDP || key.src_port != DNS_PORT {
             return;
         }
@@ -665,6 +677,29 @@ impl DnsSnoop {
         let Ok((ips, ttl)) = crate::netstack::dns::parse_response(payload, id) else {
             return;
         };
+        // Learn the answer into the shared front cache under the
+        // plain server's scope, so the next identical query is
+        // answered locally in front of tunnel selection, whichever
+        // tunnel carried this one. Forbidden destinations are never
+        // cached as answers; an empty answer is a short negative.
+        let front_key = front_dns_cache_key(
+            &format!("plain:{}", pending.server),
+            &pending.domain,
+            pending.qtype,
+        );
+        let cacheable: Vec<IpAddr> = ips
+            .iter()
+            .copied()
+            .filter(|ip| !crate::proxy::router::is_forbidden_destination_ip(*ip))
+            .collect();
+        if ips.is_empty() {
+            front_cache.insert_negative(&front_key, 30);
+        } else if !cacheable.is_empty() {
+            front_cache.insert_exact(&front_key, cacheable, ttl);
+        } else {
+            // Every answer was a forbidden destination: learn
+            // nothing, cache nothing.
+        }
         let expires = Instant::now() + Duration::from_secs(u64::from(ttl.clamp(60, 3600)));
         if self.learned.len() >= MAX_SNOOP_LEARNED {
             let now = Instant::now();
@@ -898,6 +933,10 @@ pub struct TunEndpoint {
     weights: Mutex<HashMap<String, u32>>,
     dns_snoop: Arc<Mutex<DnsSnoop>>,
     dns_resolver: Mutex<Option<Arc<dyn DnsResolver>>>,
+    /// Shared front DNS cache, in front of tunnel selection. Owned
+    /// by the engine/lifecycle and injected here, so it survives TUN
+    /// attach/detach, DoH toggles, and tunnel reconnects.
+    front_dns_cache: Arc<DnsLruCache>,
     /// Addresses served by a userspace stack (DoH's outbound TCP)
     /// instead of the TUN fd. Shared with every [`TunIpSend`].
     local_sinks: LocalSinks,
@@ -925,6 +964,24 @@ impl TunEndpoint {
     ///
     /// Returns the OS error when the fd cannot be duplicated.
     pub fn from_owned_fd(fd: OwnedFd, mtu: u16) -> io::Result<Arc<Self>> {
+        Self::from_owned_fd_with_front_cache(
+            fd,
+            mtu,
+            Arc::new(DnsLruCache::new(FRONT_DNS_CACHE_CAPACITY)),
+        )
+    }
+
+    /// Like [`Self::from_owned_fd`], sharing the engine's front DNS
+    /// cache so answers survive this endpoint's lifetime.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when the fd cannot be duplicated.
+    pub fn from_owned_fd_with_front_cache(
+        fd: OwnedFd,
+        mtu: u16,
+        front_dns_cache: Arc<DnsLruCache>,
+    ) -> io::Result<Arc<Self>> {
         let std_file = std::fs::File::from(fd);
         let read_file = std_file.try_clone()?;
         let reader = tokio::fs::File::from_std(read_file);
@@ -948,6 +1005,7 @@ impl TunEndpoint {
             weights: Mutex::new(HashMap::new()),
             dns_snoop: Arc::new(Mutex::new(DnsSnoop::default())),
             dns_resolver: Mutex::new(None),
+            front_dns_cache,
             local_sinks: Arc::new(Mutex::new(HashMap::new())),
         }))
     }
@@ -1051,9 +1109,6 @@ impl TunEndpoint {
         if self.shut_down.load(Ordering::Acquire) {
             return false;
         }
-        let Some(resolver) = self.dns_resolver.lock().clone() else {
-            return false;
-        };
         let Some(key) = parse_flow_key(bytes) else {
             return false;
         };
@@ -1064,6 +1119,38 @@ impl TunEndpoint {
             return false;
         };
         let Some(query) = parse_dns_query(payload) else {
+            return false;
+        };
+        let resolver = self.dns_resolver.lock().clone();
+        // Front-cache lookup in front of tunnel selection. The
+        // installed resolver is the DoH client, so its scope is the
+        // DoH provider; without it, plain answers are scoped by the
+        // DNS server the phone asked.
+        let scope = if resolver.is_some() {
+            DOH_CACHE_SCOPE.to_string()
+        } else {
+            format!("plain:{}", key.dst)
+        };
+        let front_key = front_dns_cache_key(&scope, &query.domain, query.qtype);
+        if let Some(hit) = self.front_dns_cache.get_hit(&front_key) {
+            let Ok(permit) = Arc::clone(&self.dns_answer_sem).try_acquire_owned() else {
+                return false;
+            };
+            let endpoint = Arc::clone(self);
+            let query_bytes = bytes.to_vec();
+            self.dns_answer_tasks.lock().spawn(async move {
+                let _permit = permit;
+                if !endpoint.shut_down.load(Ordering::Acquire) {
+                    endpoint
+                        .write_dns_answer(&query_bytes, &hit.ips, hit.ttl_secs)
+                        .await;
+                }
+            });
+            return true;
+        }
+        let Some(resolver) = resolver else {
+            // Plain miss: route through a tunnel as today; the
+            // snooped answer is learned into the front cache.
             return false;
         };
         let Ok(permit) = Arc::clone(&self.dns_answer_sem).try_acquire_owned() else {
@@ -1123,24 +1210,7 @@ impl TunEndpoint {
         }
         match outcome {
             DnsResolveOutcome::Answered(ips, ttl) => {
-                let Some(payload) = udp_payload(&query_bytes) else {
-                    return;
-                };
-                let answers: Vec<(IpAddr, u32)> = ips.iter().map(|ip| (*ip, ttl)).collect();
-                let Ok(message) = crate::netstack::dns::build_response(payload, &answers) else {
-                    return;
-                };
-                let Some(packet) = build_dns_response_packet(&query_bytes, &message) else {
-                    return;
-                };
-                let mut writer = self.writer.lock().await;
-                if writer.write_all(&packet).await.is_ok() {
-                    let _ = writer.flush().await;
-                    self.counters
-                        .packets_written
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                drop(writer);
+                self.write_dns_answer(&query_bytes, &ips, ttl).await;
             }
             DnsResolveOutcome::TlsFailed => {
                 // DoH TLS failed: fail closed. Forwarding the query as
@@ -1156,6 +1226,29 @@ impl TunEndpoint {
                 self.dispatch_packet(&query_bytes, &pool);
             }
         }
+    }
+
+    /// Write one synthesized DNS response (possibly empty, for a
+    /// negative answer) back into the TUN fd.
+    async fn write_dns_answer(&self, query_bytes: &[u8], ips: &[IpAddr], ttl: u32) {
+        let Some(payload) = udp_payload(query_bytes) else {
+            return;
+        };
+        let answers: Vec<(IpAddr, u32)> = ips.iter().map(|ip| (*ip, ttl)).collect();
+        let Ok(message) = crate::netstack::dns::build_response(payload, &answers) else {
+            return;
+        };
+        let Some(packet) = build_dns_response_packet(query_bytes, &message) else {
+            return;
+        };
+        let mut writer = self.writer.lock().await;
+        if writer.write_all(&packet).await.is_ok() {
+            let _ = writer.flush().await;
+            self.counters
+                .packets_written
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        drop(writer);
     }
 
     /// Install the checker that decides whether a tunnel may receive
@@ -1265,6 +1358,7 @@ impl TunEndpoint {
                 bytes,
                 flows: Arc::clone(&self.flows),
                 dns_snoop: Arc::clone(&self.dns_snoop),
+                front_dns_cache: Arc::clone(&self.front_dns_cache),
                 local_sinks: Arc::clone(&self.local_sinks),
                 tunnel_id: id.to_string(),
             },
@@ -1855,6 +1949,7 @@ pub struct TunIpSend {
     bytes: Arc<TunByteCounts>,
     flows: Arc<Mutex<FlowTable>>,
     dns_snoop: Arc<Mutex<DnsSnoop>>,
+    front_dns_cache: Arc<DnsLruCache>,
     local_sinks: LocalSinks,
     /// Id of the tunnel this sender belongs to, recorded on learned
     /// DNS answers for routing attribution.
@@ -1875,9 +1970,12 @@ impl IpSend for TunIpSend {
         if let Some(key) = parse_flow_key(bytes)
             && let Some(payload) = udp_payload(bytes)
         {
-            self.dns_snoop
-                .lock()
-                .note_response(&key, payload, &self.tunnel_id);
+            self.dns_snoop.lock().note_response(
+                &key,
+                payload,
+                &self.tunnel_id,
+                &self.front_dns_cache,
+            );
         }
         // Undo source NAT: a return packet addressed to the tunnel's
         // Interface address belongs to the flow whose original source
@@ -2142,6 +2240,72 @@ mod tests {
     }
 
     #[test]
+    fn test_snooped_plain_answer_is_learned_into_front_cache() {
+        // Answer learned via one tunnel must be a front-cache hit
+        // for the next identical query, with no tunnel involved.
+        let mut snoop = DnsSnoop::default();
+        let front = DnsLruCache::new(2048);
+        let query =
+            crate::netstack::dns::build_query("Example.COM.", QueryType::A, 0x1234).unwrap();
+        snoop.note_query(&snoop_query_key(20000), &query);
+        let answers = vec![(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 300)];
+        let response =
+            crate::netstack::dns::build_response(&query, &answers).expect("response builds");
+        snoop.note_response(&snoop_answer_key(20000), &response, "tunnel-a", &front);
+        let key = front_dns_cache_key("plain:1.1.1.1", "example.com", QueryType::A);
+        let hit = front.get_hit(&key).expect("front cache hit after snoop");
+        assert_eq!(hit.ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+        assert!(!hit.negative);
+        assert!(hit.ttl_secs <= 300 && hit.ttl_secs >= 299);
+        // Different upstream scopes never mix: the plain answer is
+        // not served under the DoH scope or another plain server.
+        assert!(
+            front
+                .get_hit(&front_dns_cache_key(
+                    DOH_CACHE_SCOPE,
+                    "example.com",
+                    QueryType::A
+                ))
+                .is_none()
+        );
+        assert!(
+            front
+                .get_hit(&front_dns_cache_key(
+                    "plain:9.9.9.9",
+                    "example.com",
+                    QueryType::A
+                ))
+                .is_none()
+        );
+        // AAAA is a different entry from A.
+        assert!(
+            front
+                .get_hit(&front_dns_cache_key(
+                    "plain:1.1.1.1",
+                    "example.com",
+                    QueryType::AAAA
+                ))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_front_cache_expired_and_negative_entries() {
+        let front = DnsLruCache::new(2048);
+        let key = front_dns_cache_key("plain:1.1.1.1", "example.com", QueryType::A);
+        // Zero upstream TTL: already expired, never served as fresh
+        // (no 60 s floor on the front path).
+        front.insert_exact(&key, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))], 0);
+        assert!(front.get_hit(&key).is_none(), "expired entry must miss");
+        // Negative answers are cached briefly and hidden from get().
+        front.insert_negative(&key, 3600);
+        let hit = front.get_hit(&key).expect("negative hit");
+        assert!(hit.negative && hit.ips.is_empty());
+        assert!(hit.ttl_secs <= 30, "negative TTL capped at 30 s");
+        assert!(front.get(&key).is_none(), "get() hides negative entries");
+    }
+
+    #[test]
     fn test_dns_snoop_learned_is_hard_capped() {
         let mut snoop = DnsSnoop::default();
         // 140 answers x 32 distinct public IPs each = 4480 learned
@@ -2167,7 +2331,12 @@ mod tests {
                 .collect();
             let response =
                 crate::netstack::dns::build_response(&query, &answers).expect("response builds");
-            snoop.note_response(&snoop_answer_key(src_port), &response, "tunnel-a");
+            snoop.note_response(
+                &snoop_answer_key(src_port),
+                &response,
+                "tunnel-a",
+                &DnsLruCache::new(2048),
+            );
         }
         assert!(
             snoop.learned.len() <= MAX_SNOOP_LEARNED,

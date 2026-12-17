@@ -31,7 +31,8 @@ use crate::core::registry::{
 use crate::core::selection::WarmList;
 use crate::netstack::tun::TunEndpoint;
 use crate::netstack::{
-    DEFAULT_CHANNEL_CAPACITY, StackDnsConfig, VirtualNetworkStack, VirtualTunBridge,
+    DEFAULT_CHANNEL_CAPACITY, DnsLruCache, FRONT_DNS_CACHE_CAPACITY, StackDnsConfig,
+    VirtualNetworkStack, VirtualTunBridge,
 };
 use crate::proxy::router::is_forbidden_destination_ip;
 use crate::proxy::{DynStream, ProxyTunnelTarget, ProxyUdpSocket};
@@ -636,6 +637,13 @@ pub struct LifecycleController {
     socket_protector: RwLock<Option<Arc<dyn SocketProtector>>>,
     /// Shared TUN endpoint for VPN mode, if one was attached.
     tun_endpoint: RwLock<Option<Arc<TunEndpoint>>>,
+    /// Shared front DNS cache, in front of tunnel selection: one
+    /// instance for the manager's lifetime, injected into every
+    /// tunnel boot's resolver, the TUN endpoint, and the DoH client,
+    /// so answers survive tunnel reconnects, TUN attach/detach, and
+    /// DoH toggles. Entries are keyed by upstream scope, never by
+    /// tunnel identity.
+    front_dns_cache: Arc<DnsLruCache>,
 }
 
 /// Union of all peers' `AllowedIPs` for one tunnel entry.
@@ -811,6 +819,7 @@ impl LifecycleController {
             vpn_mode: std::sync::atomic::AtomicBool::new(false),
             socket_protector: RwLock::new(None),
             tun_endpoint: RwLock::new(None),
+            front_dns_cache: Arc::new(DnsLruCache::new(FRONT_DNS_CACHE_CAPACITY)),
         })
     }
 
@@ -875,15 +884,26 @@ impl LifecycleController {
         }
     }
 
-    /// DNS config for a tunnel boot: each boot gets a fresh private
-    /// cache, so a resolution learned through one tunnel can never be
-    /// served to — and timed by — a client of another tunnel (audit
-    /// run-3 #4, shared-cache timing oracle). Sharing is kept inside
-    /// one tunnel: every connection through the same stack's resolver
-    /// uses that stack's cache. The cost is one upstream query per
-    /// tunnel for the same domain instead of one daemon-wide.
+    /// The shared front DNS cache (see the field docs). The UniFFI
+    /// engine injects this same instance into the TUN endpoint and
+    /// the DoH client.
+    pub fn front_dns_cache(&self) -> Arc<DnsLruCache> {
+        Arc::clone(&self.front_dns_cache)
+    }
+
+    /// DNS config for a tunnel boot: every boot shares the front
+    /// cache, so an answer learned through one tunnel is reusable
+    /// through another with the same upstream scope. This deliberately
+    /// reverses the audit run-3 #4 per-tunnel separation (operator
+    /// decision, 2026-12-16); upstream-scope keying in the resolver
+    /// keeps split-horizon answers apart, and the timing-oracle
+    /// exposure is accepted for this single-user engine.
     fn stack_dns_config(&self) -> StackDnsConfig {
-        StackDnsConfig::new(*self.dns_fallback.lock(), self.dns_strategy())
+        StackDnsConfig::with_shared_cache(
+            *self.dns_fallback.lock(),
+            self.dns_strategy(),
+            Arc::clone(&self.front_dns_cache),
+        )
     }
 
     /// Configure the handshake / endpoint resolution timeout for tunnel activation.
@@ -1507,7 +1527,7 @@ impl LifecycleController {
         .await
         .map(WgDevice::Proxy)?;
 
-        // Build smoltcp VirtualNetworkStack (shares the daemon-wide DNS cache)
+        // Build smoltcp VirtualNetworkStack (resolver shares the front DNS cache)
         let netstack = match VirtualNetworkStack::new_with_options(
             &config_interface,
             bridge,
@@ -2046,12 +2066,11 @@ mod tests {
     }
 
     #[test]
-    fn test_stack_dns_config_is_per_tunnel_private() {
-        // Audit run-3 #4: every tunnel boot must get its own DNS
-        // cache, so a resolution learned through one tunnel can never
-        // be served to — and timed by — another tunnel's clients.
-        // Two configs built from the same controller must not share a
-        // cache instance.
+    fn test_stack_dns_config_shares_front_cache_across_boots() {
+        // Front-cache decision (2026-12-16, reversing audit run-3
+        // #4): every tunnel boot shares one front cache so answers
+        // are reusable across tunnels; upstream-scope keying keeps
+        // different upstreams apart.
         let controller = LifecycleController::new(
             Arc::new(TunnelRegistry::new()),
             Duration::from_secs(60),
@@ -2060,8 +2079,12 @@ mod tests {
         let first = controller.stack_dns_config();
         let second = controller.stack_dns_config();
         assert!(
-            !Arc::ptr_eq(&first.shared_cache, &second.shared_cache),
-            "each tunnel boot must get a fresh private DNS cache"
+            Arc::ptr_eq(&first.shared_cache, &second.shared_cache),
+            "every tunnel boot must share the front DNS cache"
+        );
+        assert!(
+            Arc::ptr_eq(&first.shared_cache, &controller.front_dns_cache()),
+            "the shared cache is the controller's front cache"
         );
     }
 }

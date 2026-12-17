@@ -889,8 +889,12 @@ impl Engine {
                 ));
             }
             let owned = take_tun_fd(fd);
-            let endpoint = TunEndpoint::from_owned_fd(owned, mtu)
-                .map_err(|e| EngineError::OperationFailed(e.to_string()))?;
+            let endpoint = TunEndpoint::from_owned_fd_with_front_cache(
+                owned,
+                mtu,
+                self.manager.front_dns_cache(),
+            )
+            .map_err(|e| EngineError::OperationFailed(e.to_string()))?;
             if let Ok(strategy) = self.vpn_strategy.lock() {
                 endpoint.set_strategy(*strategy);
             }
@@ -1078,7 +1082,7 @@ impl Engine {
         connector: Arc<dyn DohTcpConnector>,
         endpoint: Option<&Arc<TunEndpoint>>,
     ) {
-        match DohClient::new(connector) {
+        match DohClient::new_with_cache(connector, self.manager.front_dns_cache()) {
             Ok(client) => {
                 let client = Arc::new(client);
                 if let Ok(mut slot) = self.doh_client.lock() {
