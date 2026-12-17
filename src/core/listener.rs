@@ -94,6 +94,18 @@ struct DedicatedStartup<'a> {
     bind_address: IpAddr,
 }
 
+/// Derive shared-listener per-tunnel passwords from the configured
+/// `per_tunnel.overrides` map (one place so every start path uses the same
+/// precedence).
+pub(crate) fn per_tunnel_passwords_from_overrides(
+    overrides: &HashMap<String, crate::config::TunnelPortOverride>,
+) -> HashMap<String, String> {
+    overrides
+        .iter()
+        .filter_map(|(id, ovr)| ovr.password.as_ref().map(|p| (id.clone(), p.clone())))
+        .collect()
+}
+
 impl ListenerSupervisor {
     /// Construct a new listener supervisor.
     pub fn new() -> Self {
@@ -108,6 +120,14 @@ impl ListenerSupervisor {
             global_conn_sem: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_LISTENER_CONNS)),
             ip_tracker: Arc::new(PerIpConnTracker::default()),
         }
+    }
+
+    /// Daemon-wide connection permits currently free. An idle listener
+    /// loop must not hold one: `MAX_GLOBAL_LISTENER_CONNS` bounds live
+    /// sessions, not parked accepts.
+    #[cfg(test)]
+    pub(crate) fn available_global_permits(&self) -> usize {
+        self.global_conn_sem.available_permits()
     }
 
     /// Return whether `start_all` has been invoked on this supervisor.
@@ -178,12 +198,8 @@ impl ListenerSupervisor {
         }
 
         // 2. Start configured shared listeners
-        let per_tunnel_passwords: HashMap<String, String> = config
-            .per_tunnel
-            .overrides
-            .iter()
-            .filter_map(|(id, ovr)| ovr.password.as_ref().map(|p| (id.clone(), p.clone())))
-            .collect();
+        let per_tunnel_passwords =
+            per_tunnel_passwords_from_overrides(&config.per_tunnel.overrides);
 
         for shared_cfg in &config.shared_listeners {
             let info = match self
@@ -551,17 +567,24 @@ impl ListenerSupervisor {
     pub async fn start_shared_listener(
         &self,
         settings: &SharedListenerSettings,
+        per_tunnel: &PerTunnelSettings,
         registry: &Arc<TunnelRegistry>,
         lifecycle: &Arc<LifecycleController>,
     ) -> Result<ActiveListenerInfo, CoreError> {
-        self.start_shared_listener_inner(settings, registry, lifecycle, None, HashMap::new())
+        let per_tunnel_passwords = per_tunnel_passwords_from_overrides(&per_tunnel.overrides);
+        self.start_shared_listener_inner(settings, registry, lifecycle, None, per_tunnel_passwords)
             .await
     }
 
     /// Start a single shared listener with explicit static health check parameters.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "public helper exposes the explicit health thresholds of start_shared_listener_with_options"
+    )]
     pub async fn start_shared_listener_with_health(
         &self,
         settings: &SharedListenerSettings,
+        per_tunnel: &PerTunnelSettings,
         registry: &Arc<TunnelRegistry>,
         lifecycle: &Arc<LifecycleController>,
         failure_threshold: usize,
@@ -572,7 +595,7 @@ impl ListenerSupervisor {
             registry,
             lifecycle,
             (failure_threshold, cooldown_duration),
-            HashMap::new(),
+            per_tunnel_passwords_from_overrides(&per_tunnel.overrides),
         )
         .await
     }
@@ -990,38 +1013,6 @@ struct ConnLimits {
     ip_tracker: Arc<PerIpConnTracker>,
 }
 
-async fn acquire_one_permit(
-    conn_sem: &Arc<tokio::sync::Semaphore>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    tokio::select! {
-        biased;
-        _ = shutdown_rx.changed() => {
-            if *shutdown_rx.borrow() {
-                return None;
-            }
-            Arc::clone(conn_sem).acquire_owned().await.ok()
-        }
-        res = Arc::clone(conn_sem).acquire_owned() => res.ok(),
-    }
-}
-
-/// Acquire the daemon-wide permit first, then the per-listener permit;
-/// both are held for the life of the accepted connection. The fixed
-/// order (global, then local) avoids any circular wait between loops.
-async fn acquire_listener_permits(
-    global_sem: &Arc<tokio::sync::Semaphore>,
-    conn_sem: &Arc<tokio::sync::Semaphore>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> Option<(
-    tokio::sync::OwnedSemaphorePermit,
-    tokio::sync::OwnedSemaphorePermit,
-)> {
-    let global = acquire_one_permit(global_sem, shutdown_rx).await?;
-    let local = acquire_one_permit(conn_sem, shutdown_rx).await?;
-    Some((global, local))
-}
-
 async fn drain_client_tasks(client_tasks: &mut tokio::task::JoinSet<()>, drain_dur: Duration) {
     if !client_tasks.is_empty() && !drain_dur.is_zero() {
         let deadline = tokio::time::Instant::now() + drain_dur;
@@ -1058,81 +1049,88 @@ async fn run_listener_loop(
             let _ = res;
         }
 
-        let Some((global_permit, permit)) =
-            acquire_listener_permits(&limits.global_sem, &conn_sem, &mut shutdown_rx).await
-        else {
-            break;
-        };
-
-        tokio::select! {
+        // The permits bound *live sessions*, not idle listener loops.
+        // Acquiring them before `accept()` parked one global permit per
+        // listener loop for as long as the loop waited: with the default
+        // `per_tunnel.enabled = true`, 1000 tunnels spawn 2000 loops,
+        // so half of the 4096-permit daemon-wide budget was unavailable
+        // to clients, and at 5000 tunnels (10000 loops) most dedicated
+        // ports could never reach `accept()` at all. They are taken
+        // non-blockingly after `accept()` instead: an accepted socket is
+        // either counted against the budget immediately or closed, so
+        // no accepted-but-unpermitted socket can park outside the caps
+        // (the previous await here held up to one extra fd per loop).
+        let accepted = tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
                 }
+                continue;
             }
-            res = listener.accept() => {
-                match res {
-                    Ok((stream, peer_addr)) => {
-                        set_client_nodelay(&stream, peer_addr);
-                        // Audit run-3, #5: over-cap source IPs are closed
-                        // without spawning a session, so both permits
-                        // return to the pool here and a greedy IP cannot
-                        // starve other IPs out of the global budget.
-                        let Some(ip_slot) = limits.ip_tracker.try_acquire(peer_addr.ip()) else {
-                            tracing::debug!("per-source-IP cap reached for {peer_addr}");
-                            continue;
-                        };
-                        let r = Arc::clone(&router);
-                        let local_ip = stream.local_addr().ok().map(|a| a.ip());
-                        let peer_ip = Some(peer_addr.ip());
-                        client_tasks.spawn(async move {
-                            let _ip_slot = ip_slot;
-                            let _permit = permit;
-                            let _global_permit = global_permit;
-                            let result = match listener_type {
-                                ListenerType::Socks5 => {
-                                    handle_socks5_with_addrs(stream, r, local_ip, peer_ip).await
-                                }
-                                ListenerType::Http => {
-                                    handle_http_with_peer(stream, r, peer_ip).await
-                                }
-                            };
-                            if let Err(e) = result {
-                                // A handshake timeout means the client
-                                // stalled mid-handshake and the server
-                                // closed the connection without a
-                                // reply — worth a warning so it is
-                                // diagnosable. Anything else (a client
-                                // disconnecting mid-request, a rejected
-                                // auth) is routine noise.
-                                if e.kind() == io::ErrorKind::TimedOut {
-                                    tracing::warn!(
-                                        "Proxy connection from {peer_addr} failed: {e}"
-                                    );
-                                } else {
-                                    tracing::debug!(
-                                        "Proxy connection from {peer_addr} ended: {e}"
-                                    );
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        let is_transient = matches!(
-                            e.raw_os_error(),
-                            Some(libc::EMFILE | libc::ENFILE | libc::ECONNABORTED | libc::EINTR)
-                        ) || e.kind() == io::ErrorKind::ConnectionAborted
-                            || e.kind() == io::ErrorKind::Interrupted;
-
-                        if is_transient {
-                            tracing::warn!("Transient TCP accept error: {}; backing off", e);
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+            res = listener.accept() => res,
+        };
+        match accepted {
+            Ok((stream, peer_addr)) => {
+                // Audit run-3, #5: over-cap source IPs are closed
+                // without spawning a session, so the permits are not
+                // taken and a greedy IP cannot starve other IPs.
+                let Some(ip_slot) = limits.ip_tracker.try_acquire(peer_addr.ip()) else {
+                    tracing::debug!("per-source-IP cap reached for {peer_addr}");
+                    continue;
+                };
+                let Some(global_permit) = Arc::clone(&limits.global_sem).try_acquire_owned().ok()
+                else {
+                    tracing::debug!("global connection cap reached; closing {peer_addr}");
+                    continue;
+                };
+                let Some(permit) = Arc::clone(&conn_sem).try_acquire_owned().ok() else {
+                    tracing::debug!("listener connection cap reached; closing {peer_addr}");
+                    continue;
+                };
+                set_client_nodelay(&stream, peer_addr);
+                let r = Arc::clone(&router);
+                let local_ip = stream.local_addr().ok().map(|a| a.ip());
+                let peer_ip = Some(peer_addr.ip());
+                client_tasks.spawn(async move {
+                    let _ip_slot = ip_slot;
+                    let _permit = permit;
+                    let _global_permit = global_permit;
+                    let result = match listener_type {
+                        ListenerType::Socks5 => {
+                            handle_socks5_with_addrs(stream, r, local_ip, peer_ip).await
+                        }
+                        ListenerType::Http => handle_http_with_peer(stream, r, peer_ip).await,
+                    };
+                    if let Err(e) = result {
+                        // A handshake timeout means the client
+                        // stalled mid-handshake and the server
+                        // closed the connection without a
+                        // reply — worth a warning so it is
+                        // diagnosable. Anything else (a client
+                        // disconnecting mid-request, a rejected
+                        // auth) is routine noise.
+                        if e.kind() == io::ErrorKind::TimedOut {
+                            tracing::warn!("Proxy connection from {peer_addr} failed: {e}");
                         } else {
-                            tracing::debug!("TCP listener accept stopped: {:?}", e);
-                            break;
+                            tracing::debug!("Proxy connection from {peer_addr} ended: {e}");
                         }
                     }
+                });
+            }
+            Err(e) => {
+                let is_transient = matches!(
+                    e.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ECONNABORTED | libc::EINTR)
+                ) || e.kind() == io::ErrorKind::ConnectionAborted
+                    || e.kind() == io::ErrorKind::Interrupted;
+
+                if is_transient {
+                    tracing::warn!("Transient TCP accept error: {}; backing off", e);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                } else {
+                    tracing::debug!("TCP listener accept stopped: {:?}", e);
+                    break;
                 }
             }
         }

@@ -1,0 +1,579 @@
+# Local gotatun fork changes (base: pkok1099/gotatun fe45d60530e1e624a27df57535dccd040afe30b9)
+#
+# Vendored under vendor/gotatun with the workspace members trimmed to
+# gotatun, gotatun-crypto, gotatun-packet (gotatun-cli is not vendored) and
+# the upstream README.md copied for the workspace `readme` field.
+#
+# Files changed:
+#   gotatun/src/device/builder.rs    DeviceBuilder::unbuffered_ip_pair + recv buf slot init
+#   gotatun/src/device/mod.rs        direct IpSend/IpRecv wiring, lock drops before sends,
+#                                    TUN handle lock timeout, resume recovery, recv buf slot
+#   gotatun/src/tun/buffer.rs        DirectIpSend/DirectIpRecv/Ip*Either
+#   gotatun/src/udp/buffer.rs        reusable receive scratch buffer (RecvBufSlot)
+#   gotatun/src/udp/socket/linux.rs  safe zeroed GRO slab, MAX_RECV_MESSAGES=16 (send stays 100),
+#                                    MSG_TRUNC/cmsg handling
+#
+diff --git a/gotatun/src/device/builder.rs b/gotatun/src/device/builder.rs
+index 4995780..acf165b 100644
+--- a/gotatun/src/device/builder.rs
++++ b/gotatun/src/device/builder.rs
+@@ -47,6 +47,9 @@ pub struct DeviceBuilder<Udp, TunTx, TunRx> {
+     peers: Vec<Peer>,
+     index_table: Option<IndexTable>,
+     suspended: bool,
++    /// Hand the configured `IpSend`/`IpRecv` directly to the device's own
++    /// tasks instead of wrapping them in `tun::buffer`. Off by default.
++    unbuffered_ip_pair: bool,
+ 
+     #[cfg(target_os = "linux")]
+     fwmark: Option<u32>,
+@@ -82,6 +85,7 @@ impl DeviceBuilder<Nul, Nul, Nul> {
+             peers: Vec::new(),
+             index_table: None,
+             suspended: false,
++            unbuffered_ip_pair: false,
+             #[cfg(target_os = "linux")]
+             fwmark: None,
+         }
+@@ -109,6 +113,7 @@ impl<X, Y> DeviceBuilder<Nul, X, Y> {
+             peers: self.peers,
+             index_table: self.index_table,
+             suspended: self.suspended,
++            unbuffered_ip_pair: self.unbuffered_ip_pair,
+             #[cfg(target_os = "linux")]
+             fwmark: self.fwmark,
+         }
+@@ -185,6 +190,7 @@ impl<X> DeviceBuilder<X, Nul, Nul> {
+             peers: self.peers,
+             index_table: self.index_table,
+             suspended: self.suspended,
++            unbuffered_ip_pair: self.unbuffered_ip_pair,
+             #[cfg(target_os = "linux")]
+             fwmark: self.fwmark,
+         }
+@@ -238,6 +244,21 @@ impl<X, Y, Z> DeviceBuilder<X, Y, Z> {
+         self
+     }
+ 
++    /// Skip the extra buffered IP-pair layer (`tun::buffer`) and hand
++    /// the configured [`IpSend`]/[`IpRecv`] directly to the device's
++    /// own tasks.
++    ///
++    /// Only safe when both halves already provide their own buffering
++    /// and backpressure (for example an in-process packet bridge that
++    /// awaits channel capacity in `IpSend::send`). Saves two tasks and
++    /// two channel hops per device, and keeps `IpRecv::recv`'s batching
++    /// intact: the buffered layer re-sends one packet per channel
++    /// message. Off by default, so existing callers are unaffected.
++    pub const fn unbuffered_ip_pair(mut self, unbuffered: bool) -> Self {
++        self.unbuffered_ip_pair = unbuffered;
++        self
++    }
++
+     /// Set the device to be suspended or resumed on build.
+     ///
+     /// By default, the device is brought up in the resumed state.
+@@ -291,6 +312,8 @@ impl<Udp: UdpTransportFactory, TunTx: IpSend, TunRx: IpRecv> DeviceBuilder<Udp,
+             port: self.port,
+             connection: None,
+             suspended: self.suspended,
++            unbuffered_ip_pair: self.unbuffered_ip_pair,
++            buffered_udp_recv_buf: Arc::new(parking_lot::Mutex::new(None)),
+             fatal_error: watch::Sender::new(None),
+         };
+ 
+diff --git a/gotatun/src/device/mod.rs b/gotatun/src/device/mod.rs
+index 1839b2e..fb9352a 100644
+--- a/gotatun/src/device/mod.rs
++++ b/gotatun/src/device/mod.rs
+@@ -36,6 +36,7 @@ use std::sync::{Arc, Weak};
+ use std::time::Duration;
+ use tokio::join;
+ use tokio::sync::RwLock;
++use tokio::time::timeout;
+ use tokio::sync::{Mutex, watch};
+ use tracing::{Level, instrument};
+ 
+@@ -45,6 +46,7 @@ use crate::noise::rate_limiter::RateLimiter;
+ use crate::noise::{Tunn, TunnResult};
+ use crate::packet::{PacketBufPool, WgKind};
+ use crate::task::Task;
++use crate::tun::buffer::{DirectIpRecv, DirectIpSend, IpRecvEither, IpSendEither};
+ use crate::tun::{IpRecv, IpSend, MtuWatcher};
+ use crate::udp::buffer::{BufferedUdpReceive, BufferedUdpSend};
+ use crate::udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams};
+@@ -151,6 +153,18 @@ pub(crate) struct DeviceState<T: DeviceTransports> {
+     /// traffic flows, but peers, keys, and config are retained for [`Device::resume`].
+     suspended: bool,
+ 
++    /// Whether `Connection::set_up` hands the TUN pair straight to the
++    /// device tasks instead of passing it through `tun::buffer`
++    /// (see [`DeviceBuilder::unbuffered_ip_pair`]).
++    unbuffered_ip_pair: bool,
++
++    /// Reusable scratch buffer for the buffered UDP receiver (the Linux
++    /// GRO receive slab). Kept across connection teardown/re-setup so a
++    /// lazy suspend/resume does not re-allocate and re-zero it.
++    buffered_udp_recv_buf: crate::udp::buffer::RecvBufSlot<
++        <<T::UdpTransportFactory as UdpTransportFactory>::Recv as UdpRecv>::RecvManyBuf,
++    >,
++
+     /// The task that responds to API requests.
+     api: Option<Task>,
+ 
+@@ -200,17 +214,59 @@ impl<T: DeviceTransports> Connection<T> {
+             device.port = addr.port();
+         }
+ 
+-        let (buffered_ip_tx, buffered_ip_rx) = crate::tun::buffer::channel(
+-            MAX_PACKET_BUFS,
+-            pool.clone(),
+-            Arc::clone(&device.tun_tx),
+-            Arc::clone(&device.tun_rx),
+-        )
+-        .await;
++        let (buffered_ip_tx, buffered_ip_rx) = if device.unbuffered_ip_pair {
++            // Bound the wait like the old buffered path did (5 s), so a
++            // wedged handle fails set_up loudly instead of holding the
++            // device write lock forever.
++            let tun_lock_timeout = Duration::from_secs(5);
++            let send_guard = timeout(
++                tun_lock_timeout,
++                Arc::clone(&device.tun_tx).lock_owned(),
++            )
++            .await
++            .map_err(|_| {
++                Error::IoError(io::Error::new(
++                    io::ErrorKind::TimedOut,
++                    "timed out acquiring TUN send handle",
++                ))
++            })?;
++            let recv_guard = timeout(
++                tun_lock_timeout,
++                Arc::clone(&device.tun_rx).lock_owned(),
++            )
++            .await
++            .map_err(|_| {
++                Error::IoError(io::Error::new(
++                    io::ErrorKind::TimedOut,
++                    "timed out acquiring TUN receive handle",
++                ))
++            })?;
++            (
++                IpSendEither::Direct(DirectIpSend::new(send_guard)),
++                IpRecvEither::Direct(DirectIpRecv::new(recv_guard)),
++            )
++        } else {
++            let (tx, rx) = crate::tun::buffer::channel::<T::IpSend, T::IpRecv>(
++                MAX_PACKET_BUFS,
++                pool.clone(),
++                Arc::clone(&device.tun_tx),
++                Arc::clone(&device.tun_rx),
++            )
++            .await;
++            (
++                IpSendEither::Buffered(tx),
++                IpRecvEither::Buffered(rx),
++            )
++        };
+ 
+         let buffered_udp_tx = BufferedUdpSend::new(MAX_PACKET_BUFS, udp_tx.clone());
+ 
+-        let buffered_udp_rx = BufferedUdpReceive::new(MAX_PACKET_BUFS, udp_rx, pool.clone());
++        let buffered_udp_rx = BufferedUdpReceive::new(
++            MAX_PACKET_BUFS,
++            udp_rx,
++            pool.clone(),
++            Arc::clone(&device.buffered_udp_recv_buf),
++        );
+ 
+         // Start DAITA/hooks tasks
+         #[cfg(feature = "daita")]
+@@ -254,7 +310,7 @@ impl<T: DeviceTransports> Connection<T> {
+             "handle_incoming",
+             DeviceState::handle_incoming(
+                 Arc::downgrade(&device_arc),
+-                buffered_ip_tx.clone(),
++                buffered_ip_tx,
+                 buffered_udp_tx,
+                 buffered_udp_rx,
+                 pool.clone(),
+@@ -336,7 +392,9 @@ impl<T: DeviceTransports> Device<T> {
+         {
+             let mut device = self.inner.write().await;
+ 
+-            if !device.suspended {
++            // Also bring up a device that was left suspended=false without
++            // a connection by a cancelled earlier resume/set_up.
++            if !device.suspended && device.connection.is_some() {
+                 return Ok(());
+             }
+ 
+@@ -684,11 +742,11 @@ impl<T: DeviceTransports> DeviceState<T> {
+             (private_key, public_key, rate_limiter, tun_mtu)
+         };
+ 
+-        // Batched receive: one recvmmsg (+ GRO) syscall for up to 100
+-        // datagrams instead of one recvfrom per packet. Both buffers are
+-        // created once and reused. The default `recv_many_from`
+-        // implementation reads exactly one packet, so non-Linux transports
+-        // behave exactly as before.
++        // Batched receive: one recvmmsg (+ GRO) syscall for up to
++        // MAX_RECV_MESSAGES datagrams instead of one recvfrom per packet.
++        // The buffer is created once and reused. The default
++        // `recv_many_from` implementation reads exactly one packet, so
++        // non-Linux transports behave exactly as before.
+         let mut recv_buf = Default::default();
+         let mut packets = Vec::new();
+         loop {
+@@ -770,7 +828,15 @@ impl<T: DeviceTransports> DeviceState<T> {
+                             None => Some(p),
+                         });
+ 
+-                        for packet in packets {
++                        // Collect while the peer/device locks are held, then
++                        // release both before awaiting the send: handle_outgoing
++                        // needs the same peer lock and must not be blocked by
++                        // a congested UDP channel (deadlock otherwise).
++                        let outbound: Vec<WgKind> = packets.collect();
++                        drop(peer);
++                        drop(device_guard);
++
++                        for packet in outbound {
+                             if let Err(_err) = udp_tx.send_to(packet.into(), addr).await {
+                                 tracing::trace!("udp.send_to failed");
+                                 break;
+@@ -818,6 +884,12 @@ impl<T: DeviceTransports> DeviceState<T> {
+                             continue;
+                         }
+ 
++                        // Release the device read lock and the peer mutex before
++                        // awaiting the (possibly backpressured) TUN send. Holding
++                        // them across tun_tx.send with unbuffered_ip_pair could
++                        // deadlock against handle_outgoing/handle_incoming.
++                        drop(peer);
++                        drop(device_guard);
+                         if let Err(e) = tun_tx.send(packet).await {
+                             tracing::trace!("buffered_tun_send.send failed");
+                             return Err(Error::IoError(e));
+diff --git a/gotatun/src/tun/buffer.rs b/gotatun/src/tun/buffer.rs
+index 9b52ddc..46c177c 100644
+--- a/gotatun/src/tun/buffer.rs
++++ b/gotatun/src/tun/buffer.rs
+@@ -19,7 +19,7 @@ use crate::{
+     tun::{IpRecv, IpSend, MtuWatcher},
+ };
+ use tokio::{
+-    sync::{Mutex, mpsc},
++    sync::{Mutex, OwnedMutexGuard, mpsc},
+     time::timeout,
+ };
+ use tokio_util::sync::CancellationToken;
+@@ -242,3 +242,104 @@ fn is_fatal_tun_error(err: &io::Error) -> bool {
+             | io::ErrorKind::InvalidInput
+     )
+ }
++
++/// An [`IpSend`] that owns the lock guard of the inner transport for the
++/// lifetime of the device task: no extra task and no extra channel hop.
++/// See [`crate::device::DeviceBuilder::unbuffered_ip_pair`].
++pub struct DirectIpSend<S: IpSend> {
++    inner: OwnedMutexGuard<S>,
++}
++
++impl<S: IpSend> DirectIpSend<S> {
++    /// Take ownership of `inner` until the returned handle is dropped.
++    pub const fn new(inner: OwnedMutexGuard<S>) -> Self {
++        Self { inner }
++    }
++}
++
++impl<S: IpSend> IpSend for DirectIpSend<S> {
++    async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
++        self.inner.send(packet).await
++    }
++}
++
++/// An [`IpRecv`] that owns the lock guard of the inner transport for the
++/// lifetime of the device task. See [`DirectIpSend`].
++pub struct DirectIpRecv<S: IpRecv> {
++    inner: OwnedMutexGuard<S>,
++}
++
++impl<S: IpRecv> DirectIpRecv<S> {
++    /// Take ownership of `inner` until the returned handle is dropped.
++    pub const fn new(inner: OwnedMutexGuard<S>) -> Self {
++        Self { inner }
++    }
++}
++
++impl<S: IpRecv> IpRecv for DirectIpRecv<S> {
++    async fn recv<'a>(
++        &'a mut self,
++        pool: &mut PacketBufPool,
++    ) -> io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a> {
++        self.inner.recv(pool).await
++    }
++
++    fn mtu(&self) -> MtuWatcher {
++        self.inner.mtu()
++    }
++}
++
++/// Selects between the legacy buffered IP send layer and the direct
++/// handle at device set-up time. Keeps the two paths concrete (the
++/// traits return opaque futures/iterators, so they cannot be boxed).
++pub enum IpSendEither<S: IpSend> {
++    /// Buffered through `tun::buffer` (the default).
++    Buffered(BufferedIpSend),
++    /// Directly handed to the device task.
++    Direct(DirectIpSend<S>),
++}
++
++impl<S: IpSend> IpSend for IpSendEither<S> {
++    async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
++        match self {
++            Self::Buffered(inner) => inner.send(packet).await,
++            Self::Direct(inner) => inner.send(packet).await,
++        }
++    }
++}
++
++/// Selects between the legacy buffered IP receive layer and the direct
++/// handle at device set-up time. See [`IpSendEither`].
++pub enum IpRecvEither<S: IpRecv> {
++    /// Buffered through `tun::buffer` (the default).
++    Buffered(BufferedIpRecv<S>),
++    /// Directly handed to the device task.
++    Direct(DirectIpRecv<S>),
++}
++
++impl<S: IpRecv> IpRecv for IpRecvEither<S> {
++    async fn recv<'a>(
++        &'a mut self,
++        pool: &mut PacketBufPool,
++    ) -> io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a> {
++        match self {
++            Self::Buffered(inner) => {
++                let iter: Box<dyn Iterator<Item = Packet<Ip>> + Send + 'a> =
++                    Box::new(inner.recv(pool).await?);
++                Ok(iter)
++            }
++            Self::Direct(inner) => {
++                let iter: Box<dyn Iterator<Item = Packet<Ip>> + Send + 'a> =
++                    Box::new(inner.recv(pool).await?);
++                Ok(iter)
++            }
++        }
++    }
++
++    fn mtu(&self) -> MtuWatcher {
++        match self {
++            Self::Buffered(inner) => inner.mtu(),
++            Self::Direct(inner) => inner.mtu(),
++        }
++    }
++}
+diff --git a/gotatun/src/udp/buffer.rs b/gotatun/src/udp/buffer.rs
+index 4e76a6d..1cf4709 100644
+--- a/gotatun/src/udp/buffer.rs
++++ b/gotatun/src/udp/buffer.rs
+@@ -14,6 +14,7 @@
+ use std::{net::SocketAddr, sync::Arc};
+ 
+ use futures::{FutureExt, select};
++use parking_lot::Mutex as ParkingMutex;
+ use tokio::{io, sync::mpsc};
+ 
+ use crate::packet::{Packet, PacketBufPool};
+@@ -118,6 +119,31 @@ impl UdpSend for BufferedUdpSend {
+ /// This will spawn a background task that continuously calls [`UdpRecv::recv_from`] until the
+ /// buffer is full. Any call to [`UdpRecv::recv_from`] on _this_ object will not block unless the
+ /// buffer is empty.
++/// Shared slot holding the receive scratch buffer across connection
++/// teardown and re-setup (device suspend/resume). On Linux this is the
++/// GRO receive slab: it is allocated and zeroed once, and returned to the
++/// slot when the receive task ends or is aborted, instead of being
++/// re-allocated on every lazy wake.
++pub(crate) type RecvBufSlot<B> = Arc<ParkingMutex<Option<B>>>;
++
++/// Returns the scratch buffer to its slot when the receive task is
++/// dropped (normal exit or abort).
++struct RecvBufGuard<B> {
++    buf: Option<B>,
++    slot: RecvBufSlot<B>,
++}
++
++impl<B> Drop for RecvBufGuard<B> {
++    fn drop(&mut self) {
++        if let Some(buf) = self.buf.take() {
++            let mut slot = self.slot.lock();
++            if slot.is_none() {
++                *slot = Some(buf);
++            }
++        }
++    }
++}
++
+ pub struct BufferedUdpReceive {
+     _recv_task: Arc<Task>,
+     recv_rx: mpsc::Receiver<io::Result<(Packet, SocketAddr)>>,
+@@ -125,21 +151,39 @@ pub struct BufferedUdpReceive {
+ 
+ impl BufferedUdpReceive {
+     /// Wrap a [`UdpRecv`] into a [`BufferedUdpReceive`] with `capacity`.
+-    pub fn new(
++    ///
++    /// `recv_buf_slot` is a reusable scratch buffer owned by the device;
++    /// the task takes it (or allocates a default one) and returns it on
++    /// exit/abort.
++    pub fn new<R: UdpRecv + 'static>(
+         capacity: usize,
+-        mut udp_rx: impl UdpRecv + 'static,
++        mut udp_rx: R,
+         mut recv_pool: PacketBufPool,
+-    ) -> Self {
++        recv_buf_slot: RecvBufSlot<R::RecvManyBuf>,
++    ) -> Self
++    where
++        R::RecvManyBuf: Default + Send + 'static,
++    {
+         let (recv_tx, recv_rx) = mpsc::channel(capacity);
+ 
+         let recv_task = Task::spawn("buffered UDP receive", async move {
+-            let mut recv_many_buf = Default::default();
++            let initial_buf = {
++                let mut slot = recv_buf_slot.lock();
++                slot.take().unwrap_or_default()
++            };
++            let mut recv_buf_guard = RecvBufGuard {
++                buf: Some(initial_buf),
++                slot: recv_buf_slot,
++            };
+             let mut packet_bufs = vec![];
+ 
+             loop {
+                 // Read packets from the socket.
++                let Some(recv_many_buf) = recv_buf_guard.buf.as_mut() else {
++                    return;
++                };
+                 if let Err(err) = udp_rx
+-                    .recv_many_from(&mut recv_many_buf, &mut recv_pool, &mut packet_bufs)
++                    .recv_many_from(recv_many_buf, &mut recv_pool, &mut packet_bufs)
+                     .await
+                 {
+                     let _ = recv_tx.send(Err(err)).await;
+@@ -192,7 +236,12 @@ mod test {
+     async fn empty_loopback_datagram_mustnt_stop_buffered_udp_receive() {
+         let socket = UdpSocket::bind("127.0.0.1:0".parse().unwrap(), SockOpt::default()).unwrap();
+         let addr = socket.local_addr().unwrap();
+-        let mut receiver = BufferedUdpReceive::new(16, socket, PacketBufPool::new(16));
++        let mut receiver = BufferedUdpReceive::new(
++            16,
++            socket,
++            PacketBufPool::new(16),
++            Arc::new(ParkingMutex::new(None)),
++        );
+         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+ 
+         sender.send_to(&[], addr).unwrap();
+diff --git a/gotatun/src/udp/socket/linux.rs b/gotatun/src/udp/socket/linux.rs
+index a672b8b..596487d 100644
+--- a/gotatun/src/udp/socket/linux.rs
++++ b/gotatun/src/udp/socket/linux.rs
+@@ -27,9 +27,18 @@ use crate::{
+     },
+ };
+ 
+-/// Max number of packets/messages for sendmmsg/recvmmsg
++/// Max number of packets/messages for sendmmsg.
+ const MAX_PACKET_COUNT: usize = 100;
+ 
++/// Max number of messages per recvmmsg receive batch on Linux.
++///
++/// Local fork: decoupled from the send batch (100) and reduced from 100.
++/// Each receive slot is MAX_GRO_SIZE (256 KiB), so 100 slots meant a
++/// 25 MiB receive slab per active device connection; 16 slots is 4 MiB.
++/// The slab is allocated/zeroed once per device and kept across suspend/
++/// resume by `BufferedUdpReceive` (see `udp/buffer.rs`).
++const MAX_RECV_MESSAGES: usize = 16;
++
+ #[derive(Default)]
+ pub struct SendmmsgBuf {
+     targets: Vec<Option<SockaddrStorage>>,
+@@ -115,7 +124,7 @@ mod gro {
+     // TODO: Fix constant
+     const MAX_GRO_SIZE: usize = MAX_SEGMENTS * 4096;
+ 
+-    use super::MAX_PACKET_COUNT;
++    use super::MAX_RECV_MESSAGES;
+     use crate::packet::{Packet, PacketBufPool};
+     use crate::udp::socket::map_src_addr;
+     use crate::udp::{UdpRecv, socket::UdpSocket};
+@@ -129,14 +138,17 @@ mod gro {
+     use tokio::io::Interest;
+ 
+     pub struct RecvManyBuf {
+-        pub(crate) gro_bufs: Box<[BytesMut; MAX_PACKET_COUNT]>,
++        pub(crate) gro_bufs: Box<[BytesMut; MAX_RECV_MESSAGES]>,
+     }
+ 
+     impl Default for RecvManyBuf {
+         fn default() -> Self {
+-            let mut gro_buf = BytesMut::zeroed(MAX_PACKET_COUNT * MAX_GRO_SIZE);
+-            let gro_bufs = [(); MAX_PACKET_COUNT];
+-            let gro_bufs = gro_bufs.map(|()| gro_buf.split_to(MAX_GRO_SIZE));
++            // Safe, initialized allocation. The slab is allocated and zeroed
++            // once per device and reused across suspend/resume by the
++            // BufferedUdpReceive buffer slot (previously it was re-created on
++            // every resume, which grew RSS by ~25 MiB per resume).
++            let gro_bufs = [(); MAX_RECV_MESSAGES];
++            let gro_bufs = gro_bufs.map(|()| BytesMut::zeroed(MAX_GRO_SIZE));
+             let gro_bufs = Box::new(gro_bufs);
+ 
+             Self { gro_bufs }
+@@ -176,11 +188,11 @@ mod gro {
+                     // and IPv6 UDP sockets. Using `SockaddrIn` corrupts IPv6 source addresses and
+                     // can poison the peer runtime endpoint with an unspecified IPv4 address.
+                     let headers = &mut MultiHeaders::<SockaddrStorage>::preallocate(
+-                        MAX_PACKET_COUNT,
++                        MAX_RECV_MESSAGES,
+                         Some(cmsg_space!(i32)),
+                     );
+ 
+-                    let mut io_slices: [[IoSliceMut; 1]; MAX_PACKET_COUNT] =
++                    let mut io_slices: [[IoSliceMut; 1]; MAX_RECV_MESSAGES] =
+                         std::array::from_fn(|_| [IoSliceMut::new(&mut [])]);
+ 
+                     for (i, buf) in recv_many_bufs.gro_bufs.iter_mut().enumerate() {
+@@ -190,12 +202,16 @@ mod gro {
+                     let results = nix::sys::socket::recvmmsg(
+                         fd,
+                         headers,
+-                        &mut io_slices[..MAX_PACKET_COUNT],
++                        &mut io_slices[..MAX_RECV_MESSAGES],
+                         MsgFlags::MSG_DONTWAIT,
+                         None,
+                     )?;
+ 
+                     for result in results {
++                        if result.flags.contains(MsgFlags::MSG_TRUNC) {
++                            tracing::debug!("recvmmsg returned a truncated UDP datagram; dropping it");
++                            continue;
++                        }
+                         let Some(iov) = result.iovs().next() else {
+                             cold_path();
+                             if cfg!(debug_assertions) {
+@@ -217,8 +233,10 @@ mod gro {
+ 
+                         let source_addr = map_src_addr(map_ipv4_to_ipv6, source_addr);
+ 
+-                        // TODO: is this true? Under what circumstance can the cmsg buffer overflow?
+-                        let mut cmsgs = result.cmsgs().expect("we have allocated enough memory");
++                        let Ok(mut cmsgs) = result.cmsgs() else {
++                            tracing::debug!("recvmmsg control messages truncated; dropping datagram");
++                            continue;
++                        };
+ 
+                         let gro_size = cmsgs
+                             .find_map(|cmsg| match cmsg {

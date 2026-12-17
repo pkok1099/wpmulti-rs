@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use wpmulti::netstack::{DohClient, DohTcpConnector, LocalTcpStack};
+use wpmulti::netstack::{DohClient, DohTcpConnector};
 use wpmulti::proxy::router::{DynStream, ProxyTunnelTarget};
 use wpmulti::{
     CoreError, DnsPreference as CoreDnsPreference, DnsStrategy as CoreDnsStrategy,
@@ -29,6 +29,12 @@ uniffi::setup_scaffolding!();
 
 /// Maximum tunnels the phone engine is allowed to keep active at once.
 const MAX_ACTIVE_TUNNELS_PHONE: usize = 8;
+
+/// Maximum health-check handshake attempts per probe pass on a phone
+/// (audit run-1 #54): the default is 1, and a hostile config could
+/// otherwise make start() wait for an unbounded sequence of probe
+/// timeouts and backoffs.
+const MAX_PROBE_ATTEMPTS_PHONE: usize = 3;
 
 /// A WireGuard tunnel configuration, as text, with its tunnel ID.
 ///
@@ -374,6 +380,10 @@ fn apply_phone_defaults(config: &mut MainConfig) {
     config.per_tunnel.enabled = false;
     config.admin.enabled = false;
     config.health_check.probe_concurrency = config.health_check.probe_concurrency.clamp(2, 4);
+    config.health_check.probe_attempts = config
+        .health_check
+        .probe_attempts
+        .clamp(1, MAX_PROBE_ATTEMPTS_PHONE);
 }
 
 fn parse_tunnel_confs(
@@ -553,15 +563,11 @@ impl DohTcpConnector for ManagerTcpConnector {
 /// the resolver, and reused for the client's lifetime.
 struct EndpointDohConnector {
     endpoint: Arc<TunEndpoint>,
-    stack: Arc<tokio::sync::Mutex<Option<Arc<LocalTcpStack>>>>,
 }
 
 impl EndpointDohConnector {
     fn new(endpoint: Arc<TunEndpoint>) -> Self {
-        Self {
-            endpoint,
-            stack: Arc::new(tokio::sync::Mutex::new(None)),
-        }
+        Self { endpoint }
     }
 }
 
@@ -571,18 +577,8 @@ impl DohTcpConnector for EndpointDohConnector {
         dst: SocketAddr,
     ) -> Pin<Box<dyn Future<Output = io::Result<DynStream>> + Send>> {
         let endpoint = Arc::clone(&self.endpoint);
-        let slot = Arc::clone(&self.stack);
         Box::pin(async move {
-            let stack = {
-                let mut guard = slot.lock().await;
-                if let Some(stack) = guard.as_ref() {
-                    Arc::clone(stack)
-                } else {
-                    let stack = Arc::new(LocalTcpStack::attach(endpoint)?);
-                    *guard = Some(Arc::clone(&stack));
-                    stack
-                }
-            };
+            let stack = endpoint.local_tcp_stack()?;
             stack.tcp_connect(dst).await
         })
     }
@@ -844,6 +840,12 @@ impl Engine {
             self.started.store(false, Ordering::SeqCst);
             return Err(EngineError::from(err));
         }
+        // Keep the pre-background-startup contract: when start() returns,
+        // the warm-pool complement/probe pass has run (Android has no
+        // on-demand activation on TUN route misses, so an empty VPN route
+        // table would drop the first packets). The proxy daemon's CLI does
+        // not wait here; it becomes reachable as soon as listeners bind.
+        self.manager.wait_for_warm_up().await;
         Ok(())
     }
 
@@ -881,6 +883,10 @@ impl Engine {
                 "tun mtu must be > 0".to_string(),
             ));
         }
+        // Serialize VPN attachment with any in-flight background warm-up:
+        // cancel and await it before picking the proxy-booted tunnel set to
+        // migrate, so no proxy-mode activation can escape migration.
+        self.manager.cancel_warm_up().await;
         let endpoint = {
             let mut guard = self.tun_endpoint.lock().await;
             if guard.is_some() {
@@ -889,8 +895,12 @@ impl Engine {
                 ));
             }
             let owned = take_tun_fd(fd);
-            let endpoint = TunEndpoint::from_owned_fd(owned, mtu)
-                .map_err(|e| EngineError::OperationFailed(e.to_string()))?;
+            let endpoint = TunEndpoint::from_owned_fd_with_front_cache(
+                owned,
+                mtu,
+                self.manager.front_dns_cache(),
+            )
+            .map_err(|e| EngineError::OperationFailed(e.to_string()))?;
             if let Ok(strategy) = self.vpn_strategy.lock() {
                 endpoint.set_strategy(*strategy);
             }
@@ -920,8 +930,11 @@ impl Engine {
             *guard = Some(Arc::clone(&endpoint));
             endpoint
         };
-        self.manager.set_vpn_mode(true);
+        // Install the endpoint before flipping vpn_mode so an activation
+        // running concurrently cannot observe vpn_mode=true without an
+        // endpoint (which boot_tunnel_vpn fails closed on).
         self.manager.set_tun_endpoint(Some(Arc::clone(&endpoint)));
+        self.manager.set_vpn_mode(true);
         // Fail fast when migration is needed but no protector is
         // installed: every migration boot would fail closed, and a
         // half-migrated engine is worse than a refused attach.
@@ -951,6 +964,11 @@ impl Engine {
         self.manager.stop().await?;
         if let Some(endpoint) = self.tun_endpoint.lock().await.take() {
             endpoint.shutdown().await;
+        }
+        // Release the DoH client (and its Arc<TunEndpoint>) so a stopped
+        // engine does not keep the TUN fd/endpoint alive.
+        if let Ok(mut slot) = self.doh_client.lock() {
+            *slot = None;
         }
         self.manager.clear_vpn();
         self.started.store(false, Ordering::SeqCst);
@@ -1078,7 +1096,7 @@ impl Engine {
         connector: Arc<dyn DohTcpConnector>,
         endpoint: Option<&Arc<TunEndpoint>>,
     ) {
-        match DohClient::new(connector) {
+        match DohClient::new_with_cache(connector, self.manager.front_dns_cache()) {
             Ok(client) => {
                 let client = Arc::new(client);
                 if let Ok(mut slot) = self.doh_client.lock() {
@@ -1099,6 +1117,9 @@ impl Engine {
         endpoint.shutdown().await;
         self.manager.clear_vpn();
         let _ = self.tun_endpoint.lock().await.take();
+        if let Ok(mut slot) = self.doh_client.lock() {
+            *slot = None;
+        }
     }
 }
 
@@ -1135,6 +1156,22 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_defaults_clamp_probe_attempts() {
+        let mut config = MainConfig::from_toml_str("[health_check]\nprobe_attempts = 1000000\n")
+            .expect("minimal config must parse");
+        apply_phone_defaults(&mut config);
+        assert_eq!(
+            config.health_check.probe_attempts, MAX_PROBE_ATTEMPTS_PHONE,
+            "hostile probe_attempts must be clamped to the phone bound"
+        );
+
+        let mut config = MainConfig::default();
+        config.health_check.probe_attempts = 1;
+        apply_phone_defaults(&mut config);
+        assert_eq!(config.health_check.probe_attempts, 1);
+    }
 
     /// Attach the socketpair fd standing in for Android's TUN fd.
     async fn attach_test_tun(engine: &Engine) {

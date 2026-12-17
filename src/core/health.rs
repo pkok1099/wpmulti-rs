@@ -124,31 +124,44 @@ impl TunnelHealthTracker {
         }
     }
 
-    /// Check whether the tunnel is eligible to route traffic.
+    /// Atomically check whether the tunnel is eligible to route traffic and
+    /// report whether this call claimed the `HalfOpen` trial slot.
     ///
-    /// If in `Unhealthy` state and cooldown timer has elapsed, lazily transitions
-    /// the state to `HalfOpen` and returns `true` (allowing 1 trial attempt).
-    pub fn is_routable(&self) -> bool {
+    /// Returns `Some(true)` when this call atomically claimed the single
+    /// `HalfOpen` trial slot (including a lazily expired `Unhealthy` cooldown
+    /// transitioned to `HalfOpen`), `Some(false)` when the tunnel is routable
+    /// without a trial slot (`Untested`/`Healthy`), and `None` when traffic
+    /// must not be routed (`Dead`, `Unhealthy` in cooldown, or a `HalfOpen`
+    /// trial already in flight).
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "read-then-write health check keeps the state lock scope explicit; both guards are short-lived"
+    )]
+    #[allow(
+        clippy::if_then_some_else_none,
+        reason = "the branch also mutates the tracker state before returning Some(true)"
+    )]
+    pub fn try_claim_routable(&self) -> Option<bool> {
         {
             let state = self.state.read();
             match state.status {
-                HealthStatus::Untested | HealthStatus::Healthy => return true,
-                HealthStatus::Dead => return false,
-                HealthStatus::HalfOpen if state.trial_in_flight => return false,
+                HealthStatus::Untested | HealthStatus::Healthy => return Some(false),
+                HealthStatus::Dead => return None,
+                HealthStatus::HalfOpen if state.trial_in_flight => return None,
                 HealthStatus::HalfOpen | HealthStatus::Unhealthy => {}
             }
         }
 
         let mut state = self.state.write();
         match state.status {
-            HealthStatus::Untested | HealthStatus::Healthy => true,
-            HealthStatus::Dead => false,
+            HealthStatus::Untested | HealthStatus::Healthy => Some(false),
+            HealthStatus::Dead => None,
             HealthStatus::HalfOpen => {
                 if state.trial_in_flight {
-                    false
+                    None
                 } else {
                     state.trial_in_flight = true;
-                    true
+                    Some(true)
                 }
             }
             HealthStatus::Unhealthy => {
@@ -156,17 +169,37 @@ impl TunnelHealthTracker {
                     if Instant::now() >= until {
                         state.status = HealthStatus::HalfOpen;
                         state.trial_in_flight = true;
-                        true
+                        Some(true)
                     } else {
-                        false
+                        None
                     }
                 } else {
                     state.status = HealthStatus::Healthy;
                     state.trial_in_flight = false;
-                    true
+                    Some(false)
                 }
             }
         }
+    }
+
+    /// Check whether the tunnel is eligible to route traffic.
+    ///
+    /// If in `Unhealthy` state and cooldown timer has elapsed, lazily transitions
+    /// the state to `HalfOpen` and returns `true` (allowing 1 trial attempt).
+    pub fn is_routable(&self) -> bool {
+        self.try_claim_routable().is_some()
+    }
+
+    /// Atomically claim permission for an active probe to run.
+    ///
+    /// Same gate as [`Self::try_claim_routable`]: `Some(true)` means this probe
+    /// owns the single `HalfOpen` trial slot and must release it via
+    /// [`Self::record_inconclusive`] when the probe ends without a verdict;
+    /// `Some(false)` means probing is allowed without a trial slot;
+    /// `None` means the tunnel must not be probed (Dead, cooling down, or
+    /// another trial is in flight).
+    pub fn try_claim_probe(&self) -> Option<bool> {
+        self.try_claim_routable()
     }
 
     /// Query current health status, lazily advancing from Unhealthy to HalfOpen if cooldown elapsed.
@@ -335,6 +368,41 @@ pub(crate) const fn probe_eligible(
     matches!(state, TunnelState::Active)
 }
 
+/// Releases a probe-claimed `HalfOpen` trial slot when the probe ends
+/// without recording a verdict (early return, unverified VPN probe, or
+/// a cancelled/aborted probe task). Only a probe that actually claimed
+/// the slot (`claimed == true`) releases it, so a probe of a Healthy
+/// tunnel can never clear another request's trial slot.
+struct ProbeTrialRelease {
+    health: Arc<TunnelHealthTracker>,
+    claimed: bool,
+    resolved: bool,
+}
+
+impl ProbeTrialRelease {
+    const fn new(health: Arc<TunnelHealthTracker>, claimed: bool) -> Self {
+        Self {
+            health,
+            claimed,
+            resolved: false,
+        }
+    }
+
+    /// The probe reached a verdict that was already recorded on the
+    /// tracker (success or failure); Drop must not release the slot.
+    const fn resolve(&mut self) {
+        self.resolved = true;
+    }
+}
+
+impl Drop for ProbeTrialRelease {
+    fn drop(&mut self) {
+        if self.claimed && !self.resolved {
+            self.health.record_inconclusive();
+        }
+    }
+}
+
 /// Background supervisor periodically checking Active tunnels via
 /// `force_handshake`: eager tunnels plus the lazy warm aperture.
 /// Dormant tunnels are ignored, so a dormant pool costs nothing.
@@ -458,9 +526,9 @@ impl ActiveProber {
 
     /// Probe one tunnel by id (handshake + egress check): the boot
     /// warm-up complement (see
-    /// [`crate::core::TunnelManager::start_inner`]) warms tunnels
-    /// before the periodic prober's first pass. A probe failure only
-    /// records health; it never fails the caller.
+    /// [`crate::core::TunnelManager::start_inner`]) warms tunnels in
+    /// the background task started after listeners bind. A probe
+    /// failure only records health; it never fails the caller.
     pub(crate) async fn probe_single_by_id(
         registry: &Arc<TunnelRegistry>,
         id: &str,
@@ -481,7 +549,16 @@ impl ActiveProber {
         let Some(peer_pubkey) = entry.config.read().peers.first().map(|p| p.public_key) else {
             return;
         };
-        Self::probe_single_tunnel(&entry, &active, peer_pubkey, settings.clone()).await;
+        // Atomically claim the HalfOpen trial slot (if any) before
+        // probing so a concurrent client request cannot also treat the
+        // tunnel as the single allowed trial (audit run-1 #57). The
+        // guard releases the slot as inconclusive if the probe ends
+        // without a verdict.
+        let Some(claimed) = entry.health.try_claim_probe() else {
+            return;
+        };
+        let mut trial = ProbeTrialRelease::new(Arc::clone(&entry.health), claimed);
+        Self::probe_single_tunnel(&entry, &active, peer_pubkey, settings.clone(), &mut trial).await;
     }
 
     async fn probe_eager_tunnels_with_shutdown(
@@ -527,6 +604,17 @@ impl ActiveProber {
                     }
                 };
 
+                // Claim the HalfOpen trial slot atomically before
+                // spawning the probe: the pure `probe_eligible` check
+                // above only saw a free slot, and a client request may
+                // have claimed it since (audit run-1 #57). The guard
+                // releases the slot as inconclusive if the probe task
+                // ends without a verdict, including on abort.
+                let Some(claimed) = entry.health.try_claim_probe() else {
+                    continue;
+                };
+                let mut trial = ProbeTrialRelease::new(Arc::clone(&entry.health), claimed);
+
                 let entry_ref = Arc::clone(&entry);
                 let probe_settings = settings.clone();
                 let active_clone = Arc::clone(&active);
@@ -541,6 +629,7 @@ impl ActiveProber {
                         &active_clone,
                         peer_pubkey,
                         probe_settings,
+                        &mut trial,
                     )
                     .await;
                 });
@@ -571,6 +660,7 @@ impl ActiveProber {
         active_clone: &Arc<crate::core::registry::ActiveTunnel>,
         peer_pubkey: x25519_dalek::PublicKey,
         settings: HealthCheckSettings,
+        trial: &mut ProbeTrialRelease,
     ) {
         // Handshake attempts per probe pass come from config
         // (`probe_attempts`, default 1): a failing tunnel must not hold
@@ -614,6 +704,7 @@ impl ActiveProber {
                     match active_clone.probe_egress(timeout).await {
                         Ok(crate::core::EgressProbeOutcome::Verified) => {
                             entry_ref.health.record_success();
+                            trial.resolve();
                             succeeded = true;
                             break;
                         }
@@ -665,6 +756,7 @@ impl ActiveProber {
             && *entry_ref.state.read() == TunnelState::Active
         {
             entry_ref.health.record_failure(threshold, cooldown);
+            trial.resolve();
         }
         // A tunnel that never completed a handshake and whose probe
         // could not force one may be dialing a dead edge IP: the
@@ -939,5 +1031,59 @@ mod tests {
             "cooldown should have expired without being extended"
         );
         assert_eq!(tracker.current_status(), HealthStatus::HalfOpen);
+    }
+    #[test]
+    fn test_probe_claims_half_open_trial_slot_atomically() {
+        let tracker = TunnelHealthTracker::new();
+        let threshold = 1;
+        let cooldown = Duration::from_millis(20);
+
+        // Healthy/Untested are probeable without a trial slot.
+        assert_eq!(tracker.try_claim_probe(), Some(false));
+
+        // Drive to Unhealthy, then let cooldown expire.
+        tracker.record_failure(threshold, cooldown);
+        assert_eq!(tracker.current_status(), HealthStatus::Unhealthy);
+        assert_eq!(tracker.try_claim_probe(), None);
+        std::thread::sleep(Duration::from_millis(30));
+
+        // The probe claims the single HalfOpen trial slot: a concurrent
+        // client request (is_routable) must be refused while the probe
+        // runs (audit run-1 #57).
+        assert_eq!(tracker.try_claim_probe(), Some(true));
+        assert_eq!(tracker.current_status(), HealthStatus::HalfOpen);
+        assert!(!tracker.is_routable());
+        assert!(!tracker.can_route());
+
+        // An inconclusive probe releases the slot for the next trial.
+        tracker.record_inconclusive();
+        assert!(tracker.can_route());
+        assert_eq!(tracker.try_claim_probe(), Some(true));
+    }
+
+    #[test]
+    fn test_probe_trial_release_guard_releases_only_unresolved_claim() {
+        let tracker = Arc::new(TunnelHealthTracker::new());
+        tracker.record_failure(1, Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(tracker.try_claim_probe(), Some(true));
+        assert!(!tracker.can_route());
+
+        // Dropping a claimed probe lease without a verdict releases the
+        // slot as inconclusive (early return / cancellation path).
+        drop(ProbeTrialRelease::new(Arc::clone(&tracker), true));
+        assert!(tracker.can_route());
+
+        // A probe that did not claim the slot must not release someone
+        // else's claimed trial.
+        assert_eq!(tracker.try_claim_probe(), Some(true));
+        drop(ProbeTrialRelease::new(Arc::clone(&tracker), false));
+        assert!(!tracker.can_route());
+
+        // A resolved probe leaves the recorded verdict alone.
+        let mut resolved = ProbeTrialRelease::new(Arc::clone(&tracker), true);
+        resolved.resolve();
+        drop(resolved);
+        assert!(!tracker.can_route());
     }
 }

@@ -37,7 +37,7 @@ const SYN_RETRANSMIT_WINDOW: Duration = Duration::from_secs(65);
 /// Cap on remembered SYNs: one entry per outbound connection attempt;
 /// pruning runs only when the cap is hit, so the steady-state cost is a
 /// single hash lookup per SYN.
-const MAX_REMEMBERED_SYNS: usize = 4096;
+pub(crate) const MAX_REMEMBERED_SYNS: usize = 4096;
 
 /// A `BridgeIpSend::send` that waits longer than this for RX channel
 /// capacity counts as a backpressure episode (M4 in the P=64 probe).
@@ -124,8 +124,27 @@ impl BridgeCounters {
         }
         if seen.len() >= MAX_REMEMBERED_SYNS {
             seen.retain(|_, first| first.elapsed() < SYN_RETRANSMIT_WINDOW);
+            // `retain` cannot shrink a map whose entries are all inside
+            // the window. At more than `MAX_REMEMBERED_SYNS / 65 s`
+            // new dials (~63/s) every following SYN would pay a full
+            // scan while holding the lock, i.e. cost grows with the
+            // square of the connection rate. Drop the generation
+            // instead: the only cost is a missed retransmit count
+            // until the map refills, and memory stays bounded.
+            if seen.len() >= MAX_REMEMBERED_SYNS {
+                // Drop the capacity too: a cleared HashMap keeps its
+                // buckets, so a tunnel that once burst would pin ~200 KiB
+                // for the life of its bridge.
+                *seen = HashMap::with_capacity(64);
+            }
         }
         seen.insert((src_port, seq), now);
+    }
+
+    /// Number of remembered outgoing SYNs, for the bound test.
+    #[cfg(test)]
+    pub(crate) fn remembered_syns(&self) -> usize {
+        self.syn_seen.lock().len()
     }
 }
 
@@ -219,6 +238,10 @@ pub struct BridgeIpRecv {
     tx_receiver: mpsc::Receiver<Packet<[u8]>>,
     mtu: MtuWatcher,
     notify: Arc<Notify>,
+    /// Reused drain batch: its capacity survives between calls, so a
+    /// packet-per-wake flow no longer allocates a 16-slot `Vec` per
+    /// packet. The iterator handed to gotatun drains it in place.
+    batch: Vec<Packet<Ip>>,
 }
 
 impl std::fmt::Debug for BridgeIpRecv {
@@ -242,7 +265,15 @@ impl VirtualTunBridge {
         // The bridge owns its own pool: gotatun's pool is only handed to
         // `IpRecv::recv`, so the TX token cannot draw from it. Buffers drawn
         // here return to this pool on drop via `Packet`'s return-to-pool hook.
-        let packet_pool = PacketBufPool::new(BRIDGE_PACKET_POOL_CAPACITY);
+        //
+        // Lazy, not eager: eager pre-faults one 4 KiB buffer per slot
+        // (64 KiB per bridge) even for tunnels that never carry a packet.
+        // With one bridge per active tunnel that is the largest per-tunnel
+        // RSS item measured (`examples/memprobe.rs`, `bridge` mode), and it
+        // is pure waste in a lazy daemon. Steady state is unchanged: the
+        // first `capacity` packets allocate their buffers, then the pool
+        // recycles them exactly as the eager pool did.
+        let packet_pool = PacketBufPool::new_lazy(BRIDGE_PACKET_POOL_CAPACITY);
         let counters = Arc::new(BridgeCounters::default());
 
         let bridge = Self {
@@ -266,6 +297,7 @@ impl VirtualTunBridge {
             tx_receiver,
             mtu: MtuWatcher::new(mtu),
             notify,
+            batch: Vec::with_capacity(MAX_DRAIN_BATCH_SIZE),
         };
 
         (bridge, ip_send, ip_recv)
@@ -493,7 +525,8 @@ impl IpRecv for BridgeIpRecv {
         // so no copy is needed here: `try_into_ip` validates the header and
         // reinterprets the same buffer. Gotatun's `pool` is unused by this
         // implementation; the bridge recycles its own pool on packet drop.
-        let mut packets = Vec::with_capacity(MAX_DRAIN_BATCH_SIZE);
+        let batch = &mut self.batch;
+        batch.clear();
         loop {
             let first = self.tx_receiver.recv().await.ok_or_else(|| {
                 io::Error::new(
@@ -503,7 +536,7 @@ impl IpRecv for BridgeIpRecv {
             })?;
             match first.try_into_ip() {
                 Ok(pkt) => {
-                    packets.push(pkt);
+                    batch.push(pkt);
                     break;
                 }
                 Err(e) => {
@@ -513,10 +546,10 @@ impl IpRecv for BridgeIpRecv {
         }
 
         // Opportunistic batch draining up to MAX_DRAIN_BATCH_SIZE
-        while packets.len() < MAX_DRAIN_BATCH_SIZE {
+        while batch.len() < MAX_DRAIN_BATCH_SIZE {
             match self.tx_receiver.try_recv() {
                 Ok(next) => match next.try_into_ip() {
-                    Ok(pkt) => packets.push(pkt),
+                    Ok(pkt) => batch.push(pkt),
                     Err(e) => {
                         tracing::warn!("Dropping malformed outbound IP packet from smoltcp: {e}");
                     }
@@ -528,7 +561,7 @@ impl IpRecv for BridgeIpRecv {
         // Signal smoltcp event loop that space is freed in TX queue
         self.notify.notify_one();
 
-        Ok(packets.into_iter())
+        Ok(batch.drain(..))
     }
 
     fn mtu(&self) -> MtuWatcher {

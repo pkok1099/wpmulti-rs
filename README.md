@@ -19,7 +19,7 @@ High-concurrency multi-tunnel WireGuard SOCKS5 & HTTP proxy daemon in Rust, buil
   - **HTTP Proxy** (RFC 9110 & RFC 7617): `CONNECT` tunneling (HTTPS) and forward HTTP requests, with optional `Proxy-Authorization: Basic`.
 - **Scalable Lifecycle (Lazy / On-Demand)**:
   - **Lazy mode (default)**: Tunnels start `Dormant` (0 OS sockets, ~500B metadata) and wake via `Device::resume()` when a connection arrives, then automatically suspend (`Device::suspend()`) after `idle_timeout`.
-  - **Eager mode**: Keep all or selected (`eager_tunnels`) tunnels always active and handshaked.
+  - **Eager mode**: Keep all or selected (`eager_tunnels`) tunnels always active and handshaked (up to `max_active_tunnels`).
 - **In-Tunnel Remote DNS (Anti-Leak)**:
   - Resolves domains through the WireGuard tunnel using the `.conf` `DNS` field (fallback `1.1.1.1:53`) with a TTL-aware LRU cache. Strategies: `tunnel_only` (default), `tunnel_first`, or `host`.
 - **Observability, Hot-Reload & TUI**:
@@ -60,6 +60,8 @@ fails in scripts, CI, or any non-terminal session):
 ```bash
 wpmulti top
 ```
+Startup boots eager tunnels and binds listener sockets first, then warms the pool (up to 8 tunnels), probes active tunnels and starts the periodic prober in a background task, so the daemon is reachable within a fraction of a second even with hundreds of configs. A request arriving before warm-up finishes activates its tunnel on demand (proxy mode; the Android VPN engine waits for warm-up because TUN route misses have no on-demand activation).
+
 By default (without a `wpmulti.toml`), `wpmulti` binds per-tunnel ports starting at **SOCKS5 `10000`** and **HTTP `20000`** in `lazy` mode. If a port in that range is already in use (for example by another running daemon), the daemon shifts that tunnel to the next free port and logs a warning with the actual port — the startup line lists the ports it really bound, so check it instead of assuming `10000`/`20000`. A tunnel whose port is set explicitly under `[per_tunnel.overrides]` gets no listener at all when that port is busy (same warning, no shift).
 
 ### 3. Run with `wpmulti.toml`
@@ -101,6 +103,7 @@ curl -x http://auto@127.0.0.1:8080 https://ifconfig.co
 - [Configuration Reference (`wpmulti.toml` & `.conf`)](docs/configuration.md)
 - [Proxy Modes, Routing, TUI & Admin API](docs/proxy-and-api.md)
 - [Architecture, Performance & Hardening](docs/architecture-and-performance.md)
+- [Performance Optimisation Notes (2026-12-16)](docs/perf-optimization-2026-12-16.md)
 
 ## License & Acknowledgments
 

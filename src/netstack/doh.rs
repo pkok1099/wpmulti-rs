@@ -5,13 +5,15 @@
 //! them from this client instead: one TLS connection to
 //! `cloudflare-dns.com:443` (reached through a tunnel via the injected
 //! TCP connector), HTTP/1.1 POST of the DNS wire message, answers
-//! cached per (domain, type) with the response TTL. The TLS connection
+//! cached in the shared front cache per (scope, domain, type) with
+//! the response TTL honored exactly. The TLS connection
 //! is kept alive and reused across queries; a transient failure returns
 //! `None` and the dispatcher forwards the query as plain DNS, so DoH is
 //! best-effort — except for TLS failures, which are reported distinctly
 //! ([`DohClient::resolve_detailed`]) so the dispatcher fails closed
 //! instead of silently downgrading to plaintext.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -22,11 +24,13 @@ use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use crate::netstack::dns::{DnsLruCache, QueryType, build_query, parse_response};
+use crate::netstack::dns::{
+    DnsError, DnsLruCache, QueryType, build_query, front_dns_cache_key, parse_response,
+};
 use crate::netstack::tun::{DnsResolveFuture, DnsResolveOutcome, DnsResolver};
 use crate::proxy::router::DynStream;
 
@@ -35,6 +39,9 @@ use crate::proxy::router::DynStream;
 const DOH_HOST: &str = "cloudflare-dns.com";
 const DOH_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 443);
 const DOH_PATH: &str = "/dns-query";
+/// Upstream scope of DoH answers in the shared front cache: answers
+/// from this provider never mix with plain-DNS answers.
+pub const DOH_CACHE_SCOPE: &str = "doh:cloudflare-dns.com";
 /// Whole-exchange budget (TCP + TLS + HTTP), per attempt.
 const DOH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Largest DNS message and HTTP body the client accepts.
@@ -64,15 +71,24 @@ pub trait DohTcpConnector: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = io::Result<DynStream>> + Send>>;
 }
 
-/// DNS-over-HTTPS resolver: TLS + HTTP/1.1 to Cloudflare, with answer
-/// cache and a reused connection.
+/// Cloneable DoH result shared by singleflight waiters. The TLS
+/// failure arm stays distinct so waiters fail closed like the leader.
+type SharedDohResult = Result<Option<(Vec<IpAddr>, u32)>, bool>;
+
+/// DNS-over-HTTPS resolver: TLS + HTTP/1.1 to Cloudflare, with the
+/// shared front cache and a reused connection.
 pub struct DohClient {
     connector: Arc<dyn DohTcpConnector>,
     tls: TlsConnector,
     server_name: ServerName<'static>,
     server_addr: SocketAddr,
-    cache: DnsLruCache,
+    /// Shared front cache, injected by the engine: recreating this
+    /// client (DoH toggle, TUN attach) must not empty it.
+    cache: Arc<DnsLruCache>,
     conn: AsyncMutex<Option<TlsStream<DynStream>>>,
+    /// In-flight resolutions by front-cache key, so concurrent
+    /// identical queries share one DoH exchange (singleflight).
+    inflight: AsyncMutex<HashMap<String, Arc<OnceCell<SharedDohResult>>>>,
 }
 
 impl DohClient {
@@ -83,6 +99,20 @@ impl DohClient {
     ///
     /// Returns [`DohError::Tls`] when the TLS config cannot be built.
     pub fn new(connector: Arc<dyn DohTcpConnector>) -> Result<Self, DohError> {
+        Self::new_with_cache(connector, Arc::new(DnsLruCache::new(512)))
+    }
+
+    /// Build a client over `connector` sharing the engine's front
+    /// DNS cache, so answers survive this client's recreation and
+    /// are reusable across tunnels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DohError::Tls`] when the TLS config cannot be built.
+    pub fn new_with_cache(
+        connector: Arc<dyn DohTcpConnector>,
+        cache: Arc<DnsLruCache>,
+    ) -> Result<Self, DohError> {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let provider = rustls::crypto::aws_lc_rs::default_provider();
@@ -98,7 +128,8 @@ impl DohClient {
                 .map_err(|e| DohError::Tls(e.to_string()))?
                 .to_owned(),
             server_addr: DOH_ADDR,
-            cache: DnsLruCache::new(512),
+            cache,
+            inflight: AsyncMutex::new(HashMap::new()),
             conn: AsyncMutex::new(None),
         })
     }
@@ -109,7 +140,11 @@ impl DohClient {
     /// `None` here too; callers that must fail closed on TLS errors
     /// use [`Self::resolve_detailed`] instead.
     pub async fn resolve(&self, domain: &str, qtype: QueryType) -> Option<(Vec<IpAddr>, u32)> {
-        self.resolve_detailed(domain, qtype).await.ok().flatten()
+        self.resolve_detailed(domain, qtype)
+            .await
+            .ok()
+            .flatten()
+            .filter(|(ips, _)| !ips.is_empty())
     }
 
     /// Resolve `domain` (`A` or `AAAA`) over DoH, distinguishing a
@@ -124,10 +159,56 @@ impl DohClient {
         domain: &str,
         qtype: QueryType,
     ) -> Result<Option<(Vec<IpAddr>, u32)>, DohError> {
-        let key = format!("{domain}|{}", qtype as u16);
-        if let Some(ips) = self.cache.get(&key) {
-            return Ok(Some((ips, 300)));
+        let key = front_dns_cache_key(DOH_CACHE_SCOPE, domain, qtype);
+        if let Some(hit) = self.cache.get_hit(&key) {
+            return Ok(Some((hit.ips, hit.ttl_secs)));
         }
+        // Singleflight: concurrent identical queries join one cell
+        // instead of each opening its own DoH exchange.
+        let cell = {
+            let mut inflight = self.inflight.lock().await;
+            Arc::clone(
+                inflight
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(OnceCell::new())),
+            )
+        };
+        let domain_owned = domain.to_string();
+        let shared = cell
+            .get_or_init(|| async {
+                match self.resolve_uncached(&domain_owned, qtype, &key).await {
+                    Ok(answer) => Ok(answer),
+                    Err(DohError::Tls(_)) => Err(true),
+                    Err(_) => Err(false),
+                }
+            })
+            .await
+            .clone();
+        {
+            let mut inflight = self.inflight.lock().await;
+            if inflight
+                .get(&key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &cell))
+            {
+                inflight.remove(&key);
+            }
+        }
+        match shared {
+            Ok(answer) => Ok(answer),
+            Err(true) => Err(DohError::Tls("DoH TLS handshake failed".to_string())),
+            Err(false) => Ok(None),
+        }
+    }
+
+    /// One uncached DoH resolution, storing a positive answer in the
+    /// shared front cache with its upstream TTL honored exactly, and
+    /// an empty answer as a short negative entry.
+    async fn resolve_uncached(
+        &self,
+        domain: &str,
+        qtype: QueryType,
+        key: &str,
+    ) -> Result<Option<(Vec<IpAddr>, u32)>, DohError> {
         let Ok(query) = build_query(domain, qtype, next_query_id()) else {
             return Ok(None);
         };
@@ -144,13 +225,28 @@ impl DohClient {
         else {
             return Ok(None);
         };
-        let Ok((ips, ttl)) = parse_response(&message, id) else {
-            return Ok(None);
+        let (ips, ttl) = match parse_response(&message, id) {
+            Ok(parsed) => parsed,
+            // Authenticated negative answers are answers: cache them and
+            // return NODATA/NXDOMAIN instead of treating them as transient
+            // failures that would forward the query as plaintext DNS.
+            Err(DnsError::NxDomain | DnsError::NoAddressesFound) => {
+                self.cache.insert_negative(key, 30);
+                return Ok(Some((Vec::new(), 30)));
+            }
+            Err(_) => return Ok(None),
         };
+        // Never cache or return forbidden destinations (loopback, private,
+        // link-local, mapped/compatible IPv4 forms, ...) from DoH answers.
+        let ips: Vec<IpAddr> = ips
+            .into_iter()
+            .filter(|ip| !crate::proxy::router::is_forbidden_destination_ip(*ip))
+            .collect();
         if ips.is_empty() {
-            return Ok(None);
+            self.cache.insert_negative(key, 30);
+            return Ok(Some((Vec::new(), 30)));
         }
-        self.cache.insert(&key, ips.clone(), ttl);
+        self.cache.insert_exact(key, ips.clone(), ttl);
         Ok(Some((ips, ttl)))
     }
 
@@ -169,8 +265,12 @@ impl DohClient {
             };
             let mut reader = BufReader::new(current);
             match exchange_http(&mut reader, query).await {
-                Ok(message) => {
-                    *self.conn.lock().await = Some(reader.into_inner());
+                Ok((message, connection_close)) => {
+                    // Honor Connection: close: drop the stream instead of
+                    // pooling a peer that asked us to stop using it.
+                    if !connection_close {
+                        *self.conn.lock().await = Some(reader.into_inner());
+                    }
                     return Ok(message);
                 }
                 Err(e) => {
@@ -238,7 +338,10 @@ fn next_query_id() -> u16 {
 /// as `application/dns-message`, read the HTTP/1.1 response, return
 /// its body (the DNS response message). Used over the TLS connection
 /// in production and over plain TCP in tests.
-pub(crate) async fn exchange_http<S>(stream: &mut S, query: &[u8]) -> Result<Vec<u8>, DohError>
+pub(crate) async fn exchange_http<S>(
+    stream: &mut S,
+    query: &[u8],
+) -> Result<(Vec<u8>, bool), DohError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -262,9 +365,13 @@ where
         }
         let n = stream.read(&mut byte).await?;
         if n == 0 {
-            return Err(DohError::Http(
-                "connection closed during headers".to_string(),
-            ));
+            // Clean EOF on a stale pooled connection: classify as I/O so
+            // `exchange` reconnects once on a fresh TLS stream instead of
+            // downgrading the next query to plaintext.
+            return Err(DohError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "DoH connection closed during headers",
+            )));
         }
         head.push(byte[0]);
     }
@@ -281,6 +388,7 @@ where
     }
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut connection_close = false;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -288,11 +396,16 @@ where
         match name.trim().to_ascii_lowercase().as_str() {
             "content-length" => content_length = value.trim().parse().ok(),
             "transfer-encoding" if value.trim().eq_ignore_ascii_case("chunked") => chunked = true,
+            "connection" => {
+                connection_close = value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"));
+            }
             _ => {}
         }
     }
-    if chunked {
-        read_chunked_body(stream).await
+    let body = if chunked {
+        read_chunked_body(stream).await?
     } else {
         let len = content_length
             .ok_or_else(|| DohError::Http("no content-length or chunked body".to_string()))?;
@@ -301,8 +414,9 @@ where
         }
         let mut body = vec![0u8; len];
         stream.read_exact(&mut body).await?;
-        Ok(body)
-    }
+        body
+    };
+    Ok((body, connection_close))
 }
 
 /// Read an HTTP/1.1 chunked body.

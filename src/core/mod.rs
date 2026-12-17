@@ -30,8 +30,8 @@ pub use lifecycle::{GuardedStream, GuardedTunnelTarget, LifecycleController, Tun
 pub use listener::{ActiveListenerInfo, ListenerSupervisor};
 pub use protector::{ProtectedUdpFactory, SocketProtector};
 pub use registry::{
-    ActiveTunnel, EgressProbeOutcome, MeteredStream, MeteredUdpSocket, TunnelEntry, TunnelRegistry,
-    TunnelState, TunnelStats, TunnelSummary, WgDevice,
+    ActiveTunnel, EgressProbeOutcome, MeteredStream, MeteredUdpSocket, TunnelAggregateStats,
+    TunnelEntry, TunnelRegistry, TunnelState, TunnelStats, TunnelSummary, WgDevice,
 };
 pub use router::{DedicatedTunnelRouter, IpFilteredTunnelTarget, MultiTenantRouter};
 
@@ -79,6 +79,17 @@ pub struct TunnelProbeOutcome {
     pub message: String,
 }
 
+/// Inputs for the background startup warm-up task.
+struct WarmUpTask {
+    lifecycle: Arc<LifecycleController>,
+    registry: Arc<TunnelRegistry>,
+    prober: Arc<ActiveProber>,
+    complement_ids: Vec<String>,
+    eager_tunnel_count: usize,
+    health_check: HealthCheckSettings,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Central multi-tunnel coordinator managing lifecycle, routing, and listeners.
 #[derive(Debug)]
 pub struct TunnelManager {
@@ -101,6 +112,23 @@ pub struct TunnelManager {
     lifecycle: Arc<LifecycleController>,
     listeners: Arc<ListenerSupervisor>,
     prober: Arc<ActiveProber>,
+    /// Background startup warm-up (warm-pool complement boots + the
+    /// initial eager probe + starting the active prober). Listeners are
+    /// bound before this task is spawned, so the daemon accepts traffic
+    /// immediately; tests that assert the warm pool call
+    /// [`TunnelManager::wait_for_warm_up`]. The handle is owned here for
+    /// cancellation by `stop`; waiters observe `warm_up_done` instead of
+    /// taking the handle.
+    warm_up: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// `false` while the background warm-up task is pending, `true` once
+    /// it has finished or been cancelled. Waiters subscribe to this
+    /// signal so any number of concurrent `wait_for_warm_up` calls are
+    /// idempotent and cancellation of a waiter cannot detach the task.
+    warm_up_done: tokio::sync::watch::Sender<bool>,
+    /// Set before cancelling the warm-up task so a synchronous stop
+    /// (drop path, cannot await) prevents the task tail from starting the
+    /// prober after `stop_sync` already returned.
+    warm_up_cancelled: Arc<std::sync::atomic::AtomicBool>,
     log_buffer: crate::tui::TuiLogBuffer,
 }
 
@@ -189,9 +217,10 @@ fn select_id_index(
 
 /// Target size of the boot warm pool: eager tunnels plus complement
 /// (see [`warm_up_complement_ids`]) should leave at least this many
-/// tunnels with live sessions before listeners start accepting
-/// traffic, so the first requests do not pay activation + handshake
-/// inside the failover budget.
+/// tunnels with live sessions once the background warm-up task
+/// finishes, so early requests do not pay activation + handshake
+/// inside the failover budget. Listeners are bound before this task
+/// starts, so the daemon accepts traffic immediately.
 pub(crate) const WARM_UP_TARGET_TUNNELS: usize = 8;
 
 /// Complement for the boot warm pool: the lowest tunnel ids needed to
@@ -256,6 +285,7 @@ impl TunnelManager {
 
         let listeners = Arc::new(ListenerSupervisor::new());
         let prober = Arc::new(ActiveProber::new());
+        let (warm_up_done, _) = tokio::sync::watch::channel(true);
 
         Ok(Self {
             config: RwLock::new(config),
@@ -266,6 +296,9 @@ impl TunnelManager {
             lifecycle,
             listeners,
             prober,
+            warm_up: parking_lot::Mutex::new(None),
+            warm_up_done,
+            warm_up_cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_buffer: crate::tui::TuiLogBuffer::new(500),
         })
     }
@@ -278,6 +311,13 @@ impl TunnelManager {
     /// Access the underlying [`LifecycleController`].
     pub const fn lifecycle(&self) -> &Arc<LifecycleController> {
         &self.lifecycle
+    }
+
+    /// The shared front DNS cache, in front of tunnel selection.
+    /// Injected into the TUN endpoint and the DoH client so all DNS
+    /// paths share one cache for the manager's lifetime.
+    pub fn front_dns_cache(&self) -> Arc<crate::netstack::DnsLruCache> {
+        self.lifecycle.front_dns_cache()
     }
 
     /// Enable or disable VPN mode on the lifecycle: newly booted
@@ -332,7 +372,9 @@ impl TunnelManager {
         };
         !entry.is_disabled()
             && matches!(*entry.state.read(), TunnelState::Active)
-            && entry.health.is_routable()
+            // Read-only check: a VPN/TUN usability probe must not claim a
+            // HalfOpen trial slot it will never resolve.
+            && entry.health.can_route()
     }
 
     /// Leave VPN mode: disable it and drop the TUN endpoint reference.
@@ -607,7 +649,12 @@ impl TunnelManager {
                 continue;
             };
             let is_disabled = entry.is_disabled();
-            if is_disabled && *entry.state.read() == TunnelState::Active {
+            if is_disabled
+                && matches!(
+                    *entry.state.read(),
+                    TunnelState::Active | TunnelState::Activating
+                )
+            {
                 self.suspend_disabled_tunnel(&entry).await;
             } else if was_disabled
                 && !is_disabled
@@ -654,7 +701,11 @@ impl TunnelManager {
         // pool) or a global bind change moves a live socket or a live
         // router credential: restart every listener.
         let shared_identity_changed = old_cfg.global.bind_address != new_cfg.global.bind_address
-            || old_cfg.shared_listeners != new_cfg.shared_listeners;
+            || old_cfg.shared_listeners != new_cfg.shared_listeners
+            // Shared listeners capture per-tunnel override passwords at
+            // start; a rotation/removal must restart them or the old
+            // password stays accepted.
+            || old_cfg.per_tunnel.overrides != new_cfg.per_tunnel.overrides;
         // Dedicated listeners are gated on `per_tunnel.enabled` and
         // capture their credential and ports at start; a flip or a
         // credential/port change restarts only the dedicated set.
@@ -742,50 +793,167 @@ impl TunnelManager {
     }
 
     /// Start the tunnel manager: launches lifecycle idle teardown, boots eager tunnels,
-    /// starts active prober, and starts all configured listeners.
+    /// binds all configured listeners, then runs the warm-pool complement, initial probe
+    /// pass and periodic prober start in a background task (await it with
+    /// [`TunnelManager::wait_for_warm_up`]).
     pub async fn start(&self) -> Result<(), CoreError> {
         self.start_inner(true).await
     }
 
     /// Start the tunnel manager without any proxy listeners.
     ///
-    /// Same steps as [`TunnelManager::start`] except step 5 (starting the
-    /// SOCKS5/HTTP listeners) is skipped. This is the entry point for the
-    /// Android VPN engine, where traffic arrives from a TUN interface
-    /// instead of local proxy listeners.
+    /// Same steps as [`TunnelManager::start`] except the SOCKS5/HTTP
+    /// listeners are not started. This is the entry point for the Android
+    /// VPN engine, where traffic arrives from a TUN interface instead of
+    /// local proxy listeners. The warm-pool complement, initial probe
+    /// pass and active prober start still run in the background task
+    /// (call [`TunnelManager::wait_for_warm_up`] to wait for them).
     pub async fn start_without_listeners(&self) -> Result<(), CoreError> {
         self.start_inner(false).await
     }
 
-    /// Boot + probe the warm-up complement (step 2b of
-    /// [`Self::start_inner`]): staggered, failures only warn, never
-    /// fail startup.
-    async fn warm_up_complement(&self, ids: Vec<String>, health_check: &HealthCheckSettings) {
-        if ids.is_empty() {
+    /// Spawn (replacing any previous) the background startup warm-up task.
+    async fn spawn_warm_up(
+        &self,
+        complement_ids: Vec<String>,
+        eager_tunnel_count: usize,
+        health_check: HealthCheckSettings,
+    ) {
+        let old = self.warm_up.lock().take();
+        if let Some(old) = old {
+            old.abort();
+            let _ = old.await;
+        }
+        self.warm_up_done.send_replace(false);
+        self.warm_up_cancelled.store(false, Ordering::Release);
+        // Seed the prober's live settings now (it may not be started yet) so
+        // update_settings during warm-up has a current value to amend.
+        self.prober.update_settings(health_check.clone());
+        let task = WarmUpTask {
+            lifecycle: Arc::clone(&self.lifecycle),
+            registry: Arc::clone(&self.registry),
+            prober: Arc::clone(&self.prober),
+            complement_ids,
+            eager_tunnel_count,
+            health_check,
+            cancelled: Arc::clone(&self.warm_up_cancelled),
+        };
+        let done = self.warm_up_done.clone();
+        // Spawn and store the handle while holding the slot lock so a
+        // concurrent cancel cannot observe `None` after the task started.
+        let mut slot = self.warm_up.lock();
+        let handle = tokio::spawn(async move {
+            /// Marks the warm-up complete on normal return, panic, or abort.
+            struct DoneSignal(tokio::sync::watch::Sender<bool>);
+            impl Drop for DoneSignal {
+                fn drop(&mut self) {
+                    let _ = self.0.send(true);
+                }
+            }
+            let _done = DoneSignal(done);
+            Self::run_warm_up(task).await;
+        });
+        *slot = Some(handle);
+        drop(slot);
+    }
+
+    /// Boot + probe the warm-up complement, then run the initial eager
+    /// probe pass. Spawned by [`Self::start_inner`] *after* the
+    /// listeners are bound: binding is local and fast, so a daemon that
+    /// gates startup on remote handshakes stays unreachable for
+    /// seconds (7.6 s measured at 1000 lazy tunnels; 35 s for 100 eager
+    /// tunnels, because each probe wave waits `probe_timeout`). Any
+    /// request that arrives before a tunnel is warmed simply activates
+    /// it on demand through the normal path (the per-tunnel activation
+    /// lock serializes it with the warm-up boot).
+    ///
+    /// Staggered (300-500 ms jitter) so the burst cannot push the
+    /// Cloudflare edge into cookie under-load mode, and failures only
+    /// warn: warm-up must never fail startup.
+    async fn run_warm_up(task: WarmUpTask) {
+        let WarmUpTask {
+            lifecycle,
+            registry,
+            prober,
+            complement_ids,
+            eager_tunnel_count,
+            health_check,
+            cancelled,
+        } = task;
+        if cancelled.load(Ordering::Acquire) {
             return;
         }
-        tracing::info!(
-            "Warming up {} additional tunnel(s) to reach 8 warm tunnels",
-            ids.len()
-        );
-        let mut set = tokio::task::JoinSet::new();
-        for id in ids {
-            let lifecycle = Arc::clone(&self.lifecycle);
-            let registry = Arc::clone(&self.registry);
-            let health_check = health_check.clone();
-            set.spawn(async move {
-                if let Err(e) = lifecycle.activate_tunnel(&id).await {
-                    tracing::warn!("Failed to boot warm-up tunnel '{id}': {e}");
-                    return;
+        if !complement_ids.is_empty() {
+            tracing::info!(
+                "Warming up {} additional tunnel(s) to reach 8 warm tunnels",
+                complement_ids.len()
+            );
+            let mut set = tokio::task::JoinSet::new();
+            for id in complement_ids {
+                if cancelled.load(Ordering::Acquire) {
+                    break;
                 }
-                ActiveProber::probe_single_by_id(&registry, &id, &health_check).await;
-            });
-            // Stagger spawns: ~300 ms plus up to 200 ms jitter
-            // between handshakes, a few per second at most.
-            let stagger_ms = 300 + rand::random::<u64>() % 201;
-            tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+                let lifecycle = Arc::clone(&lifecycle);
+                let registry = Arc::clone(&registry);
+                let health_check = health_check.clone();
+                set.spawn(async move {
+                    if let Err(e) = lifecycle.activate_tunnel(&id).await {
+                        tracing::warn!("Failed to boot warm-up tunnel '{id}': {e}");
+                        return;
+                    }
+                    ActiveProber::probe_single_by_id(&registry, &id, &health_check).await;
+                });
+                // Stagger spawns: ~300 ms plus up to 200 ms jitter
+                // between handshakes, a few per second at most.
+                let stagger_ms = 300 + rand::random::<u64>() % 201;
+                tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+            }
+            while set.join_next().await.is_some() {}
         }
-        while set.join_next().await.is_some() {}
+
+        if eager_tunnel_count > 0 {
+            tracing::info!("Warming up {eager_tunnel_count} eager tunnel(s) in the background");
+            ActiveProber::probe_eager_tunnels(&registry, &health_check).await;
+        }
+
+        // The periodic prober starts only after the initial probe pass, so
+        // its immediate first tick cannot race the warm-up pass (the old
+        // synchronous order ran the probe pass before starting the prober).
+        // Use the latest settings: a runtime config apply during the warm-up
+        // may have updated them after `start_inner` captured health_check.
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let latest = prober.settings_snapshot();
+        prober.start(Arc::clone(&registry), latest);
+    }
+
+    /// Wait until the background startup warm-up task (warm-pool
+    /// complement, initial probe pass, and starting the active prober)
+    /// has finished. Idempotent and safe to call concurrently: waiters
+    /// observe a completion signal rather than taking the task handle,
+    /// so `stop()` can still cancel the task. Returns immediately when
+    /// no warm-up is pending.
+    pub async fn wait_for_warm_up(&self) {
+        let mut rx = self.warm_up_done.subscribe();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Cancel the background startup warm-up task and wait until it has
+    /// been dropped (its JoinSet children are aborted with it). Safe to
+    /// call when no warm-up is pending.
+    pub async fn cancel_warm_up(&self) {
+        self.warm_up_cancelled.store(true, Ordering::Release);
+        let handle = self.warm_up.lock().take();
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let _ = self.warm_up_done.send(true);
     }
 
     async fn start_inner(&self, with_listeners: bool) -> Result<(), CoreError> {
@@ -819,7 +987,6 @@ impl TunnelManager {
             eager_ids = cap_eager_boot_ids(eager_ids, aperture);
         }
         // Captured before the boot loop below moves `eager_ids`.
-        let has_eager_tunnels = !eager_ids.is_empty();
         let eager_tunnel_count = eager_ids.len();
         // Computed before the boot loop moves `eager_ids` too: the
         // top-up ids depend only on the eager list and the registry.
@@ -865,43 +1032,26 @@ impl TunnelManager {
             }
         }
 
-        // 2b. Top the warm pool up to 8 tunnels: when fewer eager
-        // tunnels are configured, the first requests still land on
-        // dormant tunnels and pay activation + handshake inside the
-        // failover budget. Complement with the lowest tunnel ids not
-        // already eager. Boots and probes run staggered (a few
-        // handshakes per second, jittered) so the burst cannot push
-        // the Cloudflare edge into cookie under-load mode — and a
-        // complement failure only warns: warm-up must never fail
-        // startup (unlike the eager boot above).
+        // Serialize the boot listener bind with config applies (audit
+        // run-1 findings #68/#69): a `POST /config` during startup updates
+        // the live config and reconciles listeners, but a reconcile that
+        // lands before `start_all` is skipped by the `is_started`/
+        // `needs_start` guard and one that lands during `start_all` is
+        // skipped by `is_starting`. Holding `config_apply_lock` across the
+        // snapshot, bind, and warm-up seed means an apply either finishes
+        // before this snapshot (so `start_all` binds the new credentials
+        // and pool policy) or runs after `start_all` and reconciles against
+        // the live listeners.
+        let _apply_guard = self.config_apply_lock.lock().await;
         let cfg = self.config.read().clone();
-        self.warm_up_complement(complement_ids, &cfg.health_check)
-            .await;
 
-        // 3. Warm up eager tunnels: one probe pass (handshake + egress
-        // check) before any listener accepts traffic, so the first
-        // request finds live sessions instead of paying activation +
-        // handshake inside its failover budget. A probe failure only
-        // records a health failure — it never fails startup (unlike
-        // the eager boot above, where one activation error aborts the
-        // whole start). Skipped when no eager tunnel is configured, so
-        // a pure-lazy daemon starts exactly as before. The prober loop
-        // started below re-probes on its first tick; that duplicate
-        // pass is harmless (health recording is idempotent). Bounded by
-        // one probe timeout per tunnel (`probe_timeout`, default 5s).
-        if has_eager_tunnels {
-            tracing::info!(
-                "Warming up {eager_tunnel_count} eager tunnel(s) before listeners start"
-            );
-            ActiveProber::probe_eager_tunnels(&self.registry, &cfg.health_check).await;
-        }
-
-        // 4. Start active prober for eager tunnels
-        self.prober
-            .start(Arc::clone(&self.registry), cfg.health_check.clone());
-
-        // 5. Start listeners (skipped for the Android VPN engine, which
-        // receives traffic from a TUN interface instead).
+        // 3. Start listeners (skipped for the Android VPN engine, which
+        // receives traffic from a TUN interface instead). Binding is
+        // local and fast, so it happens BEFORE warm-up/probing: the
+        // daemon is reachable immediately instead of waiting seconds
+        // for remote handshakes. A request that arrives before a
+        // tunnel is warmed just activates it on demand through the
+        // normal path.
         if with_listeners
             && let Err(e) = self
                 .listeners
@@ -911,6 +1061,18 @@ impl TunnelManager {
             let _ = self.stop().await;
             return Err(e);
         }
+
+        // 4. Start the background warm-up: top the warm pool up to 8
+        // tunnels, probe eager tunnels, then start the periodic prober.
+        // When fewer eager tunnels are configured, the first requests
+        // still land on dormant tunnels and pay activation + handshake
+        // inside the failover budget. Complement uses the lowest tunnel
+        // ids not already eager. Boots and probes run staggered (a few
+        // handshakes per second, jittered) so the burst cannot push the
+        // Cloudflare edge into cookie under-load mode. Warm-up never
+        // fails startup.
+        self.spawn_warm_up(complement_ids, eager_tunnel_count, cfg.health_check)
+            .await;
 
         Ok(())
     }
@@ -922,6 +1084,7 @@ impl TunnelManager {
         self.listeners.begin_shutdown(drain_timeout);
 
         // 2. Stop background workers before draining/closing tunnels so they cannot re-activate
+        self.cancel_warm_up().await;
         self.prober.stop().await;
         self.lifecycle.stop_background_tasks().await;
 
@@ -948,6 +1111,12 @@ impl TunnelManager {
     /// `uniffi:engine-destroy-without-stop-detached-vpn`).
     /// Listeners are untouched: the engine path never starts them.
     pub fn stop_background_tasks_sync(&self) {
+        self.warm_up_cancelled.store(true, Ordering::Release);
+        let warm_up = self.warm_up.lock().take();
+        if let Some(handle) = warm_up {
+            handle.abort();
+        }
+        let _ = self.warm_up_done.send(true);
         if let Some(handle) = self.prober.stop_sync() {
             handle.abort();
         }
@@ -969,6 +1138,12 @@ impl TunnelManager {
     /// Retrieve summary snapshots for all tunnels.
     pub fn get_tunnel_stats(&self) -> Vec<TunnelSummary> {
         self.registry.get_stats()
+    }
+
+    /// Allocation-free aggregate counters for `/status` (see
+    /// [`TunnelRegistry::aggregate_stats`]).
+    pub fn get_aggregate_stats(&self) -> TunnelAggregateStats {
+        self.registry.aggregate_stats()
     }
 
     /// Manually activate a tunnel by its ID.
@@ -1074,7 +1249,14 @@ impl TunnelManager {
         // quarantine the broken files — but a tunnel whose file failed to
         // load keeps its current config instead of being removed, so a
         // corrupt file cannot delete a live tunnel from the registry.
-        let partial = load_tunnel_configs_from_dir_partial(&dir)?;
+        // Directory scan + parse of every `.conf` blocks (19 ms at 1000
+        // files, ~95 ms at 5000): keep it off the async workers so a
+        // reload does not stall in-flight proxy sessions.
+        let load_dir = dir.clone();
+        let partial =
+            tokio::task::spawn_blocking(move || load_tunnel_configs_from_dir_partial(&load_dir))
+                .await
+                .map_err(|e| CoreError::Other(format!("config reload task failed: {e}")))??;
         let mut new_tunnels = partial.configs;
         for failure in &partial.failures {
             tracing::warn!(
@@ -1207,17 +1389,14 @@ impl TunnelManager {
 
         let should_reactivate = {
             let _act_lock = existing.activation_lock.lock().await;
-            let active_conns = existing.stats.active_conns.load(Ordering::SeqCst);
             let maybe_active = existing.active.write().take();
-            if active_conns == 0 {
-                if let Some(active) = maybe_active {
-                    active.device.suspend().await;
-                    active.close_netstack().await;
-                }
-            } else {
-                // Existing connections retain their Arc<ActiveTunnel> until completion;
-                // detaching it from `existing.active` ensures new connections boot with the new config.
-                drop(maybe_active);
+            // A rotated tunnel config must not leave the old device/netstack
+            // alive as an orphan reachable through existing UDP/TCP streams:
+            // suspend and close it even while connections are active, then
+            // boot the new config lazily on the next request.
+            if let Some(active) = maybe_active {
+                active.device.suspend().await;
+                active.close_netstack().await;
             }
             *existing.state.write() = TunnelState::Dormant;
             *existing.config.write() = t_cfg.clone();
@@ -1240,20 +1419,6 @@ fn write_and_sync_file(file: &mut std::fs::File, data: &str) -> std::io::Result<
     use std::io::Write;
     file.write_all(data.as_bytes())?;
     file.sync_all()
-}
-
-fn is_parent_dir_write_blocked(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    #[cfg(unix)]
-    if matches!(
-        err.raw_os_error(),
-        Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::EBUSY | libc::EXDEV)
-    ) {
-        return true;
-    }
-    false
 }
 
 fn try_atomic_replace_blocking(path: &std::path::Path, data: &str) -> std::io::Result<()> {
@@ -1290,62 +1455,20 @@ fn try_atomic_replace_blocking(path: &std::path::Path, data: &str) -> std::io::R
     Ok(())
 }
 
-fn write_in_place_and_sync(file: &mut std::fs::File, data: &str) -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-    let target_len = u64::try_from(data.len()).map_err(std::io::Error::other)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(data.as_bytes())?;
-    file.set_len(target_len)?;
-    file.sync_all()
-}
-
-fn try_in_place_fallback_blocking(path: &std::path::Path, data: &str) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing in-place config write to non-regular file or symlink",
-        ));
-    }
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW)
-    };
-    let mut file = opts.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode();
-        if mode & 0o007 != 0 {
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o770));
-        }
-    }
-    write_in_place_and_sync(&mut file, data)
-}
-
 /// Atomically serialize and write config contents to `path`.
 ///
-/// Uses a sibling temp file + `fsync` + `rename`, falling back to a direct `O_NOFOLLOW` in-place
-/// write when only the target file (not its parent directory) is writable.
+/// Uses a sibling temp file + `fsync` + `rename`. When the parent directory
+/// cannot be written there is no atomic fallback: a direct in-place rewrite
+/// can be interrupted into a parseable truncated TOML that omits credentials
+/// and listener settings, so the save fails closed and leaves the previous
+/// file intact (audit run-1 #67).
 pub async fn write_config_atomically(
     path: &std::path::Path,
     contents: &str,
 ) -> std::io::Result<()> {
     let path_owned = path.to_path_buf();
     let data = contents.to_owned();
-    tokio::task::spawn_blocking(
-        move || match try_atomic_replace_blocking(&path_owned, &data) {
-            Ok(()) => Ok(()),
-            Err(e) if is_parent_dir_write_blocked(&e) => {
-                try_in_place_fallback_blocking(&path_owned, &data)
-            }
-            Err(e) => Err(e),
-        },
-    )
-    .await
-    .map_err(std::io::Error::other)?
+    tokio::task::spawn_blocking(move || try_atomic_replace_blocking(&path_owned, &data))
+        .await
+        .map_err(std::io::Error::other)?
 }

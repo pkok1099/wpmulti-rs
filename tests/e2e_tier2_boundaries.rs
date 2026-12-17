@@ -44,7 +44,7 @@ use wpmulti::netstack::{DnsError, DnsLruCache, VirtualTunBridge, parse_response}
 use wpmulti::proxy::{
     CMD_BIND, DirectTunnelTarget, DynStream, METHOD_GSSAPI, METHOD_NO_ACCEPTABLE, METHOD_NO_AUTH,
     METHOD_USER_PASS, PoolKeyword, ProxyAuthError, ProxyTunnelTarget, ProxyUdpSocket,
-    REP_CMD_NOT_SUPPORTED, SingleTunnelRouter, TunnelRouter, TunnelSelector, handle_http,
+    REP_CMD_NOT_SUPPORTED, SingleTunnelRouter, TunnelRouter, TunnelSelector, handle_http_with_peer,
     handle_socks5_with_addrs, parse_authority, parse_socks5_udp_packet,
 };
 use wpmulti::tui::{TuiApp, TuiDataSource, format_bytes, render_dashboard};
@@ -562,7 +562,7 @@ async fn spawn_real_http_server_with_target(
     ));
     tokio::spawn(async move {
         if let Ok((stream, _)) = listener.accept().await {
-            let _ = handle_http(stream, router).await;
+            let _ = handle_http_with_peer(stream, router, None).await;
         }
     });
     addr

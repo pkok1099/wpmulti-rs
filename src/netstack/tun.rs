@@ -35,18 +35,23 @@
 //!   routed to a tunnel whose address differs, the dispatcher rewrites
 //!   the source (fixing IPv4/TCP/UDP checksums) and the return
 //!   packet's destination is rewritten back before it re-enters TUN.
-//! * DNS is routed, not answered — unless DoH is on. A UDP packet to
-//!   port 53 is an ordinary UDP flow: it follows the flow table /
-//!   AllowedIPs like any other packet and is answered by the peer's
-//!   resolver. With a [`DnsResolver`] installed (DoH), A/AAAA queries
-//!   are instead answered locally from the resolver and never enter a
-//!   tunnel; anything the resolver transiently cannot answer is
+//! * DNS is answered from the shared front cache when possible. The
+//!   cache sits in front of tunnel selection, keyed by upstream scope
+//!   (DoH provider, or plain DNS server address) + domain + type —
+//!   never by tunnel — so an answer learned through one tunnel is
+//!   served locally for the next identical query whichever tunnel
+//!   would have carried it. On a miss with a [`DnsResolver`]
+//!   installed (DoH), A/AAAA queries are answered by the resolver
+//!   (its TLS connection still rides a tunnel) and stored in the
+//!   front cache; anything the resolver transiently cannot answer is
 //!   forwarded as plain DNS, so a transient DoH failure never
 //!   black-holes a lookup — but a TLS failure fails closed and the
-//!   query is dropped rather than downgraded to plaintext. The
-//!   dispatcher also snoops queries and answers (`DnsSnoop`) to learn
-//!   which IPs belong to which domain, so domain rules can pin later
-//!   flows to a chosen tunnel.
+//!   query is dropped rather than downgraded to plaintext. On a miss
+//!   without DoH, the query is routed as an ordinary UDP flow and
+//!   the snooped answer (`DnsSnoop`) is learned into the front cache
+//!   under the plain server's scope, so the repeat query is a local
+//!   hit. The snooper also learns which IPs belong to which domain,
+//!   so domain rules can pin later flows to a chosen tunnel.
 //! * IPv6 extension headers are not parsed: ports are read at the fixed
 //!   offset 40. Packets with extension headers still route correctly by
 //!   destination address; only their flow key may carry wrong ports.
@@ -75,7 +80,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use zerocopy::IntoBytes;
 
 use crate::netstack::DEFAULT_CHANNEL_CAPACITY;
-use crate::netstack::dns::QueryType;
+use crate::netstack::dns::{DnsLruCache, FRONT_DNS_CACHE_CAPACITY, QueryType, front_dns_cache_key};
+use crate::netstack::doh::DOH_CACHE_SCOPE;
 
 /// Idle time after which a flow-table entry is dropped and the next
 /// packet of that flow is re-routed by `AllowedIPs`.
@@ -131,6 +137,17 @@ pub struct TunByteCounts {
     pub rx_bytes: AtomicU64,
     /// Bytes sent into the tunnel (read from the TUN fd).
     pub tx_bytes: AtomicU64,
+    /// Unix seconds of the last packet crossing this tunnel (either
+    /// direction); used by idle suspend/eviction so VPN traffic keeps a
+    /// tunnel alive just like proxy connections do.
+    pub last_active_at: AtomicU64,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Point-in-time snapshot of [`TunCounters`], plus dispatcher state.
@@ -194,8 +211,9 @@ const DNS_PORT: u16 = 53;
 /// intercepted query spawns one task that can live up to the 10 s DoH
 /// budget, so without a bound a burst of local queries spawns
 /// unbounded tasks (audit run-1, `tun-doh-answer-unbounded-spawn`).
-/// Past the bound the dispatcher routes the query through the tunnel
-/// as plain DNS instead of spawning, so no lookup is black-holed.
+/// Past the bound, when a DoH resolver is installed the query is dropped
+/// (fail closed) so DoH-protected names never leak as plaintext DNS; with
+/// no resolver installed the dispatcher routes it normally.
 const MAX_CONCURRENT_DNS_ANSWERS: usize = 32;
 
 /// Most finished DNS answer tasks the dispatcher reaps per read-loop
@@ -390,6 +408,22 @@ impl FlowTable {
         }
     }
 
+    /// Drop every flow pinned to `tunnel_id` (and its reverse-NAT index
+    /// entries), so a suspended/detached/reconfigured tunnel cannot keep
+    /// carrying an old flow with stale route/NAT state.
+    pub fn remove_tunnel(&mut self, tunnel_id: &str) {
+        self.entries
+            .retain(|_, entry| entry.route.tunnel_id != tunnel_id);
+        self.reverse
+            .retain(|_, original| self.entries.contains_key(original));
+    }
+
+    /// Drop every pinned flow (endpoint shutdown/reattach).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.reverse.clear();
+    }
+
     /// Look a flow up, refreshing its idle timer. An expired entry is
     /// dropped and reported as a miss; the drop goes through
     /// [`FlowTable::remove`] so a NATed flow's reverse-NAT index entry
@@ -420,18 +454,57 @@ impl FlowTable {
     /// table is at `MAX_FLOW_ENTRIES` and the key is new, expired
     /// entries are dropped first, then the oldest flow is evicted, so
     /// the table never grows past the cap.
-    pub fn insert(&mut self, key: FlowKey, route: FlowRoute) {
+    ///
+    /// Returns `false` without changing the table when this flow's
+    /// NAT-adjusted key is already the reverse-NAT index entry of a
+    /// different live forward flow. Two forward keys that differ only
+    /// in `src` can map onto one NAT five-tuple; allowing the second
+    /// binding would overwrite the first owner and make return packets
+    /// for one local endpoint get rewritten and delivered to the other
+    /// (audit run-1, #71). The colliding flow is refused instead.
+    pub fn insert(&mut self, key: FlowKey, route: FlowRoute) -> bool {
+        let new_nat_key = (route.nat_src != route.orig_src).then_some(FlowKey {
+            src: route.nat_src,
+            ..key
+        });
+        if let Some(nat_key) = new_nat_key
+            && let Some(owner) = self.reverse.get(&nat_key).copied()
+            && owner != key
+        {
+            let owner_expired = self.entries.get(&owner).is_some_and(|entry| {
+                Instant::now().duration_since(entry.last_seen) > self.idle_timeout
+            });
+            if owner_expired {
+                // The old owner is already idle-expired; drop it (and
+                // its reverse binding) so a stale index entry does not
+                // block a new flow from claiming the NAT five-tuple.
+                self.remove(&owner);
+            }
+            if !owner_expired && self.entries.contains_key(&owner) {
+                return false;
+            }
+        }
         if !self.entries.contains_key(&key) && self.entries.len() >= MAX_FLOW_ENTRIES {
             self.prune_expired();
             if self.entries.len() >= MAX_FLOW_ENTRIES {
                 self.evict_oldest();
             }
         }
-        if route.nat_src != route.orig_src {
-            let nat_key = FlowKey {
-                src: route.nat_src,
+        // Re-pinning an existing flow with a different NAT source must
+        // drop its old reverse entry, or a later `remove` would leave
+        // that stale mapping behind.
+        if let Some(old) = self.entries.get(&key)
+            && old.route.nat_src != old.route.orig_src
+        {
+            let old_nat_key = FlowKey {
+                src: old.route.nat_src,
                 ..key
             };
+            if self.reverse.get(&old_nat_key) == Some(&key) {
+                self.reverse.remove(&old_nat_key);
+            }
+        }
+        if let Some(nat_key) = new_nat_key {
             self.reverse.insert(nat_key, key);
         }
         self.entries.insert(
@@ -441,6 +514,7 @@ impl FlowTable {
                 last_seen: Instant::now(),
             },
         );
+        true
     }
 
     /// Evict the least-recently-seen flow (and its reverse-NAT index,
@@ -452,6 +526,9 @@ impl FlowTable {
     }
 
     /// Drop a flow pin (e.g. its tunnel was detached mid-flight).
+    /// A reverse-NAT index entry is removed only when it still maps
+    /// back to `key`, so removing a flow cannot delete the binding of
+    /// a different flow that now owns the same NAT five-tuple.
     pub fn remove(&mut self, key: &FlowKey) {
         if let Some(entry) = self.entries.get(key)
             && entry.route.nat_src != entry.route.orig_src
@@ -460,7 +537,9 @@ impl FlowTable {
                 src: entry.route.nat_src,
                 ..*key
             };
-            self.reverse.remove(&nat_key);
+            if self.reverse.get(&nat_key) == Some(key) {
+                self.reverse.remove(&nat_key);
+            }
         }
         self.entries.remove(key);
     }
@@ -582,6 +661,12 @@ impl std::fmt::Debug for TunTables {
 const MAX_SNOOP_PENDING: usize = 1024;
 const MAX_SNOOP_LEARNED: usize = 4096;
 const MAX_SNOOP_IPS_PER_ANSWER: usize = 32;
+/// A pending query older than this is stale: its answer is not
+/// learned and the entry is dropped. Expired entries are also pruned
+/// when `note_query` needs room at `MAX_SNOOP_PENDING`; an entry that
+/// is never answered may therefore sit until the cap prunes it, but
+/// the map is hard-capped so this cannot grow without bound.
+const SNOOP_PENDING_TTL: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 struct PendingQuery {
     domain: String,
@@ -603,7 +688,9 @@ struct LearnedAddr {
 #[derive(Default)]
 struct DnsSnoop {
     pending: HashMap<(IpAddr, u16, u16), PendingQuery>,
-    learned: HashMap<IpAddr, LearnedAddr>,
+    /// Keyed by (address, domain) so two domains resolving to the same IP do
+    /// not overwrite each other's routing attribution.
+    learned: HashMap<(IpAddr, String), LearnedAddr>,
     rules: Vec<(String, String)>,
 }
 
@@ -616,7 +703,7 @@ impl DnsSnoop {
         if self.pending.len() >= MAX_SNOOP_PENDING {
             let now = Instant::now();
             self.pending
-                .retain(|_, entry| now.duration_since(entry.sent) < Duration::from_secs(30));
+                .retain(|_, entry| now.duration_since(entry.sent) < SNOOP_PENDING_TTL);
             // Still full: evict the oldest pending query so the map
             // never grows past the cap.
             if self.pending.len() >= MAX_SNOOP_PENDING
@@ -640,16 +727,32 @@ impl DnsSnoop {
     /// addresses for the domain the matching query asked about.
     /// `tunnel_id` is the tunnel the answer arrived via, recorded on
     /// each learned entry for routing attribution.
-    fn note_response(&mut self, key: &FlowKey, payload: &[u8], tunnel_id: &str) {
+    fn note_response(
+        &mut self,
+        key: &FlowKey,
+        payload: &[u8],
+        tunnel_id: &str,
+        front_cache: &DnsLruCache,
+    ) {
         if key.proto != PROTO_UDP || key.src_port != DNS_PORT {
             return;
         }
         let Some(id) = read_u16_be(payload, 0) else {
             return;
         };
-        let Some(pending) = self.pending.remove(&(key.dst, key.dst_port, id)) else {
+        let pending_key = (key.dst, key.dst_port, id);
+        // Look the pending query up without consuming it: a malformed,
+        // wrong-server, or wrong-question reply must not suppress
+        // learning from the later genuine answer (audit run-1, #64).
+        // An entry past its TTL is stale and is dropped here so a
+        // never-answered or malformed-answer query cannot linger.
+        let Some(pending) = self.pending.get(&pending_key).cloned() else {
             return;
         };
+        if Instant::now().duration_since(pending.sent) >= SNOOP_PENDING_TTL {
+            self.pending.remove(&pending_key);
+            return;
+        }
         // Bind the answer to the query it claims to answer: it must
         // come from the server that was asked, and its question
         // section must match the asked name and type. An answer from
@@ -665,34 +768,63 @@ impl DnsSnoop {
         let Ok((ips, ttl)) = crate::netstack::dns::parse_response(payload, id) else {
             return;
         };
+        // The answer passed every validation; consume the pending
+        // query now so a replay of this same answer cannot learn twice.
+        self.pending.remove(&pending_key);
+        // Learn the answer into the shared front cache under the
+        // plain server's scope, so the next identical query is
+        // answered locally in front of tunnel selection, whichever
+        // tunnel carried this one. Forbidden destinations are never
+        // cached as answers; an empty answer is a short negative.
+        let front_key = front_dns_cache_key(
+            &format!("plain:{}", pending.server),
+            &pending.domain,
+            pending.qtype,
+        );
+        let cacheable: Vec<IpAddr> = ips
+            .iter()
+            .copied()
+            .filter(|ip| !crate::proxy::router::is_forbidden_destination_ip(*ip))
+            .collect();
+        if ips.is_empty() {
+            front_cache.insert_negative(&front_key, 30);
+        } else if !cacheable.is_empty() {
+            front_cache.insert_exact(&front_key, cacheable, ttl);
+        } else {
+            // Every answer was a forbidden destination: learn
+            // nothing, cache nothing.
+        }
+        self.learn_addresses(&pending.domain, &ips, ttl, tunnel_id);
+    }
+
+    /// Learn `(domain -> addresses)` routing attribution from an answer.
+    /// Never learns forbidden destinations; the map is capped and evicts
+    /// the earliest-expiring entry when full.
+    fn learn_addresses(&mut self, domain: &str, ips: &[IpAddr], ttl: u32, via_tunnel: &str) {
         let expires = Instant::now() + Duration::from_secs(u64::from(ttl.clamp(60, 3600)));
         if self.learned.len() >= MAX_SNOOP_LEARNED {
             let now = Instant::now();
             self.learned.retain(|_, entry| entry.expires > now);
         }
-        // Never learn a destination the proxy itself must refuse: a
-        // poisoned answer pointing at loopback/private space must not
-        // become a routing pin. At most `MAX_SNOOP_IPS_PER_ANSWER`
-        // addresses are learned from one response, and the map never
-        // grows past its cap: when full, the earliest-expiring entry
-        // is evicted first.
         for ip in ips
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|ip| !crate::proxy::router::is_forbidden_destination_ip(*ip))
             .take(MAX_SNOOP_IPS_PER_ANSWER)
         {
             if self.learned.len() >= MAX_SNOOP_LEARNED
-                && let Some((&oldest, _)) =
+                && let Some((oldest, _)) =
                     self.learned.iter().min_by_key(|(_, entry)| entry.expires)
             {
+                let oldest = oldest.clone();
                 self.learned.remove(&oldest);
             }
             self.learned.insert(
-                ip,
+                (ip, domain.to_string()),
                 LearnedAddr {
-                    domain: pending.domain.clone(),
+                    domain: domain.to_string(),
                     expires,
-                    via_tunnel: tunnel_id.to_string(),
+                    via_tunnel: via_tunnel.to_string(),
                 },
             );
         }
@@ -702,25 +834,40 @@ impl DnsSnoop {
     /// learned from a DNS answer whose domain the rule covers.
     /// Suffix match: `example.com` also covers `video.example.com`.
     fn rule_tunnel_for(&mut self, dst: IpAddr) -> Option<String> {
-        let entry = self.learned.get(&dst)?.clone();
-        if entry.expires <= Instant::now() {
-            self.learned.remove(&dst);
-            return None;
+        let now = Instant::now();
+        self.learned
+            .retain(|(ip, _), entry| *ip != dst || entry.expires > now);
+        // Multiple domains can resolve to one IP. Apply the operator's most
+        // specific matching domain rule across all live attributions for
+        // that IP; out-of-rule domains do not erase a rule-matching one.
+        let mut best: Option<(usize, String, String, String)> = None;
+        for ((ip, _), entry) in &self.learned {
+            if *ip != dst {
+                continue;
+            }
+            let Some((suffix, tunnel)) = self.rules.iter().find(|(suffix, _)| {
+                entry.domain == *suffix || entry.domain.ends_with(&format!(".{suffix}"))
+            }) else {
+                continue;
+            };
+            let score = suffix.len();
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, ..)| *best_score < score)
+            {
+                best = Some((
+                    score,
+                    tunnel.clone(),
+                    entry.domain.clone(),
+                    entry.via_tunnel.clone(),
+                ));
+            }
         }
-        let rule = self.rules.iter().find(|(suffix, _)| {
-            entry.domain == *suffix || entry.domain.ends_with(&format!(".{suffix}"))
-        })?;
-        // Attribution is observable: the answer that taught this
-        // mapping arrived via `entry.via_tunnel`, which may differ
-        // from the rule's tunnel — the pin is the operator's rule,
-        // the attribution records where the evidence came from.
+        let (_, tunnel, domain, via_tunnel) = best?;
         tracing::debug!(
-            "DnsSnoop: pinning {dst} (learned for {} via tunnel {}) to rule tunnel {}",
-            entry.domain,
-            entry.via_tunnel,
-            rule.1
+            "DnsSnoop: pinning {dst} (learned for {domain} via tunnel {via_tunnel}) to rule tunnel {tunnel}"
         );
-        Some(rule.1.clone())
+        Some(tunnel)
     }
 
     /// Route `suffix` (and its subdomains) to `tunnel_id`. Replaces
@@ -898,9 +1045,17 @@ pub struct TunEndpoint {
     weights: Mutex<HashMap<String, u32>>,
     dns_snoop: Arc<Mutex<DnsSnoop>>,
     dns_resolver: Mutex<Option<Arc<dyn DnsResolver>>>,
+    /// Shared front DNS cache, in front of tunnel selection. Owned
+    /// by the engine/lifecycle and injected here, so it survives TUN
+    /// attach/detach, DoH toggles, and tunnel reconnects.
+    front_dns_cache: Arc<DnsLruCache>,
     /// Addresses served by a userspace stack (DoH's outbound TCP)
     /// instead of the TUN fd. Shared with every [`TunIpSend`].
     local_sinks: LocalSinks,
+    /// Single reusable outbound TCP stack for DoH, shared across DoH
+    /// client reinstalls on this endpoint. Weak so the stack tears down
+    /// once the last DoH client/query releases it.
+    local_tcp_stack: Mutex<Option<std::sync::Weak<crate::netstack::local::LocalTcpStack>>>,
 }
 
 impl std::fmt::Debug for TunEndpoint {
@@ -925,6 +1080,24 @@ impl TunEndpoint {
     ///
     /// Returns the OS error when the fd cannot be duplicated.
     pub fn from_owned_fd(fd: OwnedFd, mtu: u16) -> io::Result<Arc<Self>> {
+        Self::from_owned_fd_with_front_cache(
+            fd,
+            mtu,
+            Arc::new(DnsLruCache::new(FRONT_DNS_CACHE_CAPACITY)),
+        )
+    }
+
+    /// Like [`Self::from_owned_fd`], sharing the engine's front DNS
+    /// cache so answers survive this endpoint's lifetime.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when the fd cannot be duplicated.
+    pub fn from_owned_fd_with_front_cache(
+        fd: OwnedFd,
+        mtu: u16,
+        front_dns_cache: Arc<DnsLruCache>,
+    ) -> io::Result<Arc<Self>> {
         let std_file = std::fs::File::from(fd);
         let read_file = std_file.try_clone()?;
         let reader = tokio::fs::File::from_std(read_file);
@@ -948,8 +1121,37 @@ impl TunEndpoint {
             weights: Mutex::new(HashMap::new()),
             dns_snoop: Arc::new(Mutex::new(DnsSnoop::default())),
             dns_resolver: Mutex::new(None),
+            front_dns_cache,
             local_sinks: Arc::new(Mutex::new(HashMap::new())),
+            local_tcp_stack: Mutex::new(None),
         }))
+    }
+
+    /// Return the endpoint's shared outbound TCP stack for DoH,
+    /// attaching one on first use. Reusing it means installing a new
+    /// DoH client while an old query is in flight does not collide with
+    /// the fixed local sink registration (`AlreadyExists`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the stack build/registration error when the stack cannot
+    /// be attached.
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the slot lock must be held across attach to serialize concurrent first attachers"
+    )]
+    pub fn local_tcp_stack(
+        self: &Arc<Self>,
+    ) -> io::Result<Arc<crate::netstack::local::LocalTcpStack>> {
+        let mut slot = self.local_tcp_stack.lock();
+        if let Some(existing) = slot.as_ref().and_then(std::sync::Weak::upgrade) {
+            return Ok(existing);
+        }
+        let stack = Arc::new(crate::netstack::local::LocalTcpStack::attach(Arc::clone(
+            self,
+        ))?);
+        *slot = Some(Arc::downgrade(&stack));
+        Ok(stack)
     }
 
     /// Configured TUN MTU, as passed by Android.
@@ -1051,9 +1253,6 @@ impl TunEndpoint {
         if self.shut_down.load(Ordering::Acquire) {
             return false;
         }
-        let Some(resolver) = self.dns_resolver.lock().clone() else {
-            return false;
-        };
         let Some(key) = parse_flow_key(bytes) else {
             return false;
         };
@@ -1066,8 +1265,44 @@ impl TunEndpoint {
         let Some(query) = parse_dns_query(payload) else {
             return false;
         };
-        let Ok(permit) = Arc::clone(&self.dns_answer_sem).try_acquire_owned() else {
+        let resolver = self.dns_resolver.lock().clone();
+        // Front-cache lookup in front of tunnel selection. The
+        // installed resolver is the DoH client, so its scope is the
+        // DoH provider; without it, plain answers are scoped by the
+        // DNS server the phone asked.
+        let scope = if resolver.is_some() {
+            DOH_CACHE_SCOPE.to_string()
+        } else {
+            format!("plain:{}", key.dst)
+        };
+        let front_key = front_dns_cache_key(&scope, &query.domain, query.qtype);
+        if let Some(hit) = self.front_dns_cache.get_hit(&front_key) {
+            let Ok(permit) = Arc::clone(&self.dns_answer_sem).try_acquire_owned() else {
+                // With DoH installed, failing open to plaintext DNS would
+                // leak the query; drop it instead (fail closed).
+                return resolver.is_some();
+            };
+            let endpoint = Arc::clone(self);
+            let query_bytes = bytes.to_vec();
+            self.dns_answer_tasks.lock().spawn(async move {
+                let _permit = permit;
+                if !endpoint.shut_down.load(Ordering::Acquire) {
+                    endpoint
+                        .write_dns_answer(&query_bytes, &hit.ips, hit.ttl_secs)
+                        .await;
+                }
+            });
+            return true;
+        }
+        let Some(resolver) = resolver else {
+            // Plain miss: route through a tunnel as today; the
+            // snooped answer is learned into the front cache.
             return false;
+        };
+        let Ok(permit) = Arc::clone(&self.dns_answer_sem).try_acquire_owned() else {
+            // DoH resolver installed: fail closed (drop) rather than
+            // forwarding the query as plaintext DNS.
+            return true;
         };
         let endpoint = Arc::clone(self);
         let query_bytes = bytes.to_vec();
@@ -1123,24 +1358,7 @@ impl TunEndpoint {
         }
         match outcome {
             DnsResolveOutcome::Answered(ips, ttl) => {
-                let Some(payload) = udp_payload(&query_bytes) else {
-                    return;
-                };
-                let answers: Vec<(IpAddr, u32)> = ips.iter().map(|ip| (*ip, ttl)).collect();
-                let Ok(message) = crate::netstack::dns::build_response(payload, &answers) else {
-                    return;
-                };
-                let Some(packet) = build_dns_response_packet(&query_bytes, &message) else {
-                    return;
-                };
-                let mut writer = self.writer.lock().await;
-                if writer.write_all(&packet).await.is_ok() {
-                    let _ = writer.flush().await;
-                    self.counters
-                        .packets_written
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                drop(writer);
+                self.write_dns_answer(&query_bytes, &ips, ttl).await;
             }
             DnsResolveOutcome::TlsFailed => {
                 // DoH TLS failed: fail closed. Forwarding the query as
@@ -1158,6 +1376,50 @@ impl TunEndpoint {
         }
     }
 
+    /// Write one synthesized DNS response (possibly empty, for a
+    /// negative answer) back into the TUN fd.
+    async fn write_dns_answer(&self, query_bytes: &[u8], ips: &[IpAddr], ttl: u32) {
+        let Some(payload) = udp_payload(query_bytes) else {
+            return;
+        };
+        // Local answers (front-cache hits, DoH) never pass through
+        // `DnsSnoop::note_response`, so learn their attribution here for
+        // operator domain routing rules.
+        if let Some(query) = parse_dns_query(payload) {
+            let ips_filtered: Vec<IpAddr> = ips
+                .iter()
+                .copied()
+                .filter(|ip| !crate::proxy::router::is_forbidden_destination_ip(*ip))
+                .collect();
+            if !ips_filtered.is_empty() {
+                self.dns_snoop
+                    .lock()
+                    .learn_addresses(&query.domain, &ips_filtered, ttl, "local");
+            }
+        }
+        // Defensive filtering: never synthesize a forbidden destination
+        // even if a resolver/cache path returned one.
+        let answers: Vec<(IpAddr, u32)> = ips
+            .iter()
+            .filter(|ip| !crate::proxy::router::is_forbidden_destination_ip(**ip))
+            .map(|ip| (*ip, ttl))
+            .collect();
+        let Ok(message) = crate::netstack::dns::build_response(payload, &answers) else {
+            return;
+        };
+        let Some(packet) = build_dns_response_packet(query_bytes, &message) else {
+            return;
+        };
+        let mut writer = self.writer.lock().await;
+        if writer.write_all(&packet).await.is_ok() {
+            let _ = writer.flush().await;
+            self.counters
+                .packets_written
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        drop(writer);
+    }
+
     /// Install the checker that decides whether a tunnel may receive
     /// new flows (health / state / disabled). `None` clears it and
     /// every tunnel counts as usable again.
@@ -1172,6 +1434,17 @@ impl TunEndpoint {
             .lock()
             .as_ref()
             .is_none_or(|checker| checker.is_usable(id))
+    }
+
+    /// Last unix second any packet crossed `id` through the VPN data
+    /// plane (either direction), if the tunnel has a counter entry.
+    pub fn tunnel_last_active(&self, id: &str) -> Option<u64> {
+        let ts = self
+            .bytes
+            .lock()
+            .get(id)
+            .map_or(0, |counts| counts.last_active_at.load(Ordering::Relaxed));
+        (ts > 0).then_some(ts)
     }
 
     /// Per-tunnel byte counts `(rx_bytes, tx_bytes)` for the VPN data
@@ -1265,6 +1538,7 @@ impl TunEndpoint {
                 bytes,
                 flows: Arc::clone(&self.flows),
                 dns_snoop: Arc::clone(&self.dns_snoop),
+                front_dns_cache: Arc::clone(&self.front_dns_cache),
                 local_sinks: Arc::clone(&self.local_sinks),
                 tunnel_id: id.to_string(),
             },
@@ -1280,6 +1554,7 @@ impl TunEndpoint {
     /// the route; the device keeps the same receiver throughout.
     pub fn suspend_tunnel(&self, id: &str) {
         self.tables.lock().routes.retain(|route| route.id != id);
+        self.flows.lock().remove_tunnel(id);
     }
 
     /// Resume a tunnel: re-add its route (no-op when the tunnel was
@@ -1300,6 +1575,9 @@ impl TunEndpoint {
             allowed_ips,
             interface_addrs,
         });
+        drop(tables);
+        // Fresh route/NAT must not be bypassed by a pinned old flow.
+        self.flows.lock().remove_tunnel(id);
     }
 
     /// Detach a tunnel for good: drop its route and its channel.
@@ -1309,6 +1587,8 @@ impl TunEndpoint {
         let mut tables = self.tables.lock();
         tables.routes.retain(|route| route.id != id);
         tables.channels.remove(id);
+        drop(tables);
+        self.flows.lock().remove_tunnel(id);
     }
 
     /// Stop the dispatcher and drop every route and channel. The TUN
@@ -1352,6 +1632,8 @@ impl TunEndpoint {
         let mut tables = self.tables.lock();
         tables.routes.clear();
         tables.channels.clear();
+        drop(tables);
+        self.flows.lock().clear();
         handle
     }
 
@@ -1411,6 +1693,9 @@ impl TunEndpoint {
                         counts
                             .tx_bytes
                             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        counts
+                            .last_active_at
+                            .store(unix_now_secs(), Ordering::Relaxed);
                     }
                 }
             }
@@ -1504,7 +1789,14 @@ impl TunEndpoint {
         };
         {
             let mut flows = self.flows.lock();
-            flows.insert(*key, route.clone());
+            if !flows.insert(*key, route.clone()) {
+                tracing::debug!(
+                    "TunEndpoint: refusing flow {} -> {}: reverse-NAT binding already owned by another flow",
+                    key.src,
+                    key.dst
+                );
+                return None;
+            }
             if flows.len() > 1024 {
                 flows.prune_expired();
             }
@@ -1855,6 +2147,7 @@ pub struct TunIpSend {
     bytes: Arc<TunByteCounts>,
     flows: Arc<Mutex<FlowTable>>,
     dns_snoop: Arc<Mutex<DnsSnoop>>,
+    front_dns_cache: Arc<DnsLruCache>,
     local_sinks: LocalSinks,
     /// Id of the tunnel this sender belongs to, recorded on learned
     /// DNS answers for routing attribution.
@@ -1875,9 +2168,12 @@ impl IpSend for TunIpSend {
         if let Some(key) = parse_flow_key(bytes)
             && let Some(payload) = udp_payload(bytes)
         {
-            self.dns_snoop
-                .lock()
-                .note_response(&key, payload, &self.tunnel_id);
+            self.dns_snoop.lock().note_response(
+                &key,
+                payload,
+                &self.tunnel_id,
+                &self.front_dns_cache,
+            );
         }
         // Undo source NAT: a return packet addressed to the tunnel's
         // Interface address belongs to the flow whose original source
@@ -1937,6 +2233,9 @@ impl IpSend for TunIpSend {
                 self.bytes
                     .rx_bytes
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                self.bytes
+                    .last_active_at
+                    .store(unix_now_secs(), Ordering::Relaxed);
                 Ok(())
             }
             Err(e) => {
@@ -2142,6 +2441,326 @@ mod tests {
     }
 
     #[test]
+    fn test_dns_snoop_invalid_answer_does_not_consume_pending_query() {
+        let mut snoop = DnsSnoop::default();
+        let front = DnsLruCache::new(2048);
+        let query =
+            crate::netstack::dns::build_query("video.example.com", QueryType::A, 0x1234).unwrap();
+        snoop.note_query(&snoop_query_key(20000), &query);
+        let answers = vec![(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 300)];
+        let genuine =
+            crate::netstack::dns::build_response(&query, &answers).expect("response builds");
+        let cache_key = front_dns_cache_key("plain:1.1.1.1", "video.example.com", QueryType::A);
+
+        // Wrong source server: rejected, pending kept.
+        let wrong_server = FlowKey {
+            src: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            ..snoop_answer_key(20000)
+        };
+        snoop.note_response(&wrong_server, &genuine, "tunnel-a", &front);
+        assert_eq!(
+            snoop.pending.len(),
+            1,
+            "wrong-server reply must not consume pending"
+        );
+        assert!(front.get_hit(&cache_key).is_none());
+
+        // Right server, wrong question: rejected, pending kept.
+        let other_query =
+            crate::netstack::dns::build_query("other.example.com", QueryType::A, 0x1234).unwrap();
+        let wrong_question =
+            crate::netstack::dns::build_response(&other_query, &answers).expect("response builds");
+        snoop.note_response(
+            &snoop_answer_key(20000),
+            &wrong_question,
+            "tunnel-a",
+            &front,
+        );
+        assert_eq!(
+            snoop.pending.len(),
+            1,
+            "wrong-question reply must not consume pending"
+        );
+        assert!(front.get_hit(&cache_key).is_none());
+
+        // Right server and question but truncated answer (parse_response
+        // fails): rejected, pending kept.
+        let truncated = &genuine[..genuine.len() - 16];
+        snoop.note_response(&snoop_answer_key(20000), truncated, "tunnel-a", &front);
+        assert_eq!(
+            snoop.pending.len(),
+            1,
+            "unparseable reply must not consume pending"
+        );
+        assert!(front.get_hit(&cache_key).is_none());
+
+        // The genuine answer arriving after all the invalid replies is
+        // still learned and consumes the pending entry.
+        snoop.note_response(&snoop_answer_key(20000), &genuine, "tunnel-a", &front);
+        assert_eq!(snoop.pending.len(), 0, "successful answer consumes pending");
+        let hit = front
+            .get_hit(&cache_key)
+            .expect("front cache hit after genuine snooped answer");
+        assert_eq!(hit.ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    }
+
+    #[test]
+    fn test_dns_snoop_stale_pending_query_expires() {
+        let mut snoop = DnsSnoop::default();
+        let front = DnsLruCache::new(2048);
+        let query =
+            crate::netstack::dns::build_query("video.example.com", QueryType::A, 0x1234).unwrap();
+        snoop.note_query(&snoop_query_key(20000), &query);
+        let pending_key = (snoop_query_key(20000).src, 20000, 0x1234);
+        snoop
+            .pending
+            .get_mut(&pending_key)
+            .expect("pending recorded")
+            .sent = Instant::now() - SNOOP_PENDING_TTL - Duration::from_secs(1);
+        let answers = vec![(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 300)];
+        let genuine =
+            crate::netstack::dns::build_response(&query, &answers).expect("response builds");
+        snoop.note_response(&snoop_answer_key(20000), &genuine, "tunnel-a", &front);
+        assert!(
+            snoop.pending.is_empty(),
+            "an answer to a stale pending query drops the entry"
+        );
+        assert!(
+            front
+                .get_hit(&front_dns_cache_key(
+                    "plain:1.1.1.1",
+                    "video.example.com",
+                    QueryType::A
+                ))
+                .is_none(),
+            "a stale pending query must not learn an answer"
+        );
+    }
+
+    #[test]
+    fn test_flow_table_refuses_reverse_nat_collision() {
+        let mut table = FlowTable::default();
+        let app_src: IpAddr = "10.0.0.2".parse().unwrap();
+        let stack_src: IpAddr = "10.255.255.254".parse().unwrap();
+        let nat_src: IpAddr = "10.0.0.100".parse().unwrap();
+        let key_a = FlowKey {
+            proto: PROTO_TCP,
+            src: app_src,
+            dst: "1.1.1.1".parse().unwrap(),
+            src_port: 50000,
+            dst_port: 443,
+        };
+        // A second local source with the same destination and port
+        // maps to the same NAT five-tuple (src replaced by nat_src).
+        let key_b = FlowKey {
+            src: stack_src,
+            ..key_a
+        };
+        let route = |orig_src: IpAddr| FlowRoute {
+            tunnel_id: "tunnel-a".to_string(),
+            orig_src,
+            nat_src,
+        };
+        assert!(
+            table.insert(key_a, route(app_src)),
+            "first NATed flow pins normally"
+        );
+        let nat_key = FlowKey {
+            src: nat_src,
+            ..key_a
+        };
+        assert_eq!(
+            table
+                .lookup_reverse(&nat_key)
+                .expect("reverse lookup works")
+                .orig_src,
+            app_src
+        );
+
+        assert!(
+            !table.insert(key_b, route(stack_src)),
+            "colliding reverse-NAT binding must be refused"
+        );
+        assert!(
+            table.lookup(&key_b).is_none(),
+            "refused flow must not be pinned without its reverse binding"
+        );
+        assert_eq!(
+            table.reverse.len(),
+            1,
+            "refused flow must not overwrite the existing reverse entry"
+        );
+        assert_eq!(
+            table
+                .lookup_reverse(&nat_key)
+                .expect("existing reverse binding remains")
+                .orig_src,
+            app_src,
+            "return packets must still be rewritten to the original owner"
+        );
+
+        // Removing the refused key is a no-op and must not delete the
+        // owner's reverse binding; removing the owner does clean it up.
+        table.remove(&key_b);
+        assert_eq!(
+            table
+                .lookup_reverse(&nat_key)
+                .expect("owner reverse binding survives unrelated remove")
+                .orig_src,
+            app_src
+        );
+        table.remove(&key_a);
+        assert!(
+            table.reverse.is_empty(),
+            "removing the owner deletes its reverse binding"
+        );
+    }
+
+    #[test]
+    fn test_flow_table_expired_owner_does_not_block_colliding_flow() {
+        let mut table = FlowTable::new(Duration::from_millis(5));
+        let app_src: IpAddr = "10.0.0.2".parse().unwrap();
+        let stack_src: IpAddr = "10.255.255.254".parse().unwrap();
+        let nat_src: IpAddr = "10.0.0.100".parse().unwrap();
+        let key_a = FlowKey {
+            proto: PROTO_TCP,
+            src: app_src,
+            dst: "1.1.1.1".parse().unwrap(),
+            src_port: 50000,
+            dst_port: 443,
+        };
+        let key_b = FlowKey {
+            src: stack_src,
+            ..key_a
+        };
+        let route = |orig_src: IpAddr| FlowRoute {
+            tunnel_id: "tunnel-a".to_string(),
+            orig_src,
+            nat_src,
+        };
+        assert!(table.insert(key_a, route(app_src)));
+        std::thread::sleep(Duration::from_millis(15));
+        // The old owner is idle-expired, so the colliding flow may take
+        // over the NAT five-tuple instead of being permanently blocked.
+        assert!(table.insert(key_b, route(stack_src)));
+        assert_eq!(table.reverse.len(), 1);
+        let nat_key = FlowKey {
+            src: nat_src,
+            ..key_b
+        };
+        assert_eq!(
+            table
+                .lookup_reverse(&nat_key)
+                .expect("new owner reverse binding")
+                .orig_src,
+            stack_src
+        );
+    }
+
+    #[test]
+    fn test_flow_table_repin_drops_old_reverse_binding() {
+        let mut table = FlowTable::default();
+        let orig_src: IpAddr = "10.0.0.2".parse().unwrap();
+        let old_nat: IpAddr = "10.0.0.100".parse().unwrap();
+        let new_nat: IpAddr = "10.0.0.200".parse().unwrap();
+        let key = FlowKey {
+            proto: PROTO_TCP,
+            src: orig_src,
+            dst: "1.1.1.1".parse().unwrap(),
+            src_port: 50000,
+            dst_port: 443,
+        };
+        let route = |nat_src: IpAddr| FlowRoute {
+            tunnel_id: "tunnel-a".to_string(),
+            orig_src,
+            nat_src,
+        };
+        assert!(table.insert(key, route(old_nat)));
+        let old_nat_key = FlowKey {
+            src: old_nat,
+            ..key
+        };
+        assert!(table.lookup_reverse(&old_nat_key).is_some());
+        assert!(table.insert(key, route(new_nat)));
+        assert!(
+            table.lookup_reverse(&old_nat_key).is_none(),
+            "old reverse binding must be dropped when a flow is re-pinned to a new NAT source"
+        );
+        let new_nat_key = FlowKey {
+            src: new_nat,
+            ..key
+        };
+        assert!(table.lookup_reverse(&new_nat_key).is_some());
+        assert_eq!(table.reverse.len(), 1);
+    }
+
+    #[test]
+    fn test_snooped_plain_answer_is_learned_into_front_cache() {
+        // Answer learned via one tunnel must be a front-cache hit
+        // for the next identical query, with no tunnel involved.
+        let mut snoop = DnsSnoop::default();
+        let front = DnsLruCache::new(2048);
+        let query =
+            crate::netstack::dns::build_query("Example.COM.", QueryType::A, 0x1234).unwrap();
+        snoop.note_query(&snoop_query_key(20000), &query);
+        let answers = vec![(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 300)];
+        let response =
+            crate::netstack::dns::build_response(&query, &answers).expect("response builds");
+        snoop.note_response(&snoop_answer_key(20000), &response, "tunnel-a", &front);
+        let key = front_dns_cache_key("plain:1.1.1.1", "example.com", QueryType::A);
+        let hit = front.get_hit(&key).expect("front cache hit after snoop");
+        assert_eq!(hit.ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+        assert!(!hit.negative);
+        assert!(hit.ttl_secs <= 300 && hit.ttl_secs >= 299);
+        // Different upstream scopes never mix: the plain answer is
+        // not served under the DoH scope or another plain server.
+        assert!(
+            front
+                .get_hit(&front_dns_cache_key(
+                    DOH_CACHE_SCOPE,
+                    "example.com",
+                    QueryType::A
+                ))
+                .is_none()
+        );
+        assert!(
+            front
+                .get_hit(&front_dns_cache_key(
+                    "plain:9.9.9.9",
+                    "example.com",
+                    QueryType::A
+                ))
+                .is_none()
+        );
+        // AAAA is a different entry from A.
+        assert!(
+            front
+                .get_hit(&front_dns_cache_key(
+                    "plain:1.1.1.1",
+                    "example.com",
+                    QueryType::AAAA
+                ))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_front_cache_expired_and_negative_entries() {
+        let front = DnsLruCache::new(2048);
+        let key = front_dns_cache_key("plain:1.1.1.1", "example.com", QueryType::A);
+        // Zero upstream TTL: already expired, never served as fresh
+        // (no 60 s floor on the front path).
+        front.insert_exact(&key, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))], 0);
+        assert!(front.get_hit(&key).is_none(), "expired entry must miss");
+        // Negative answers are cached briefly and hidden from get().
+        front.insert_negative(&key, 3600);
+        let hit = front.get_hit(&key).expect("negative hit");
+        assert!(hit.negative && hit.ips.is_empty());
+        assert!(hit.ttl_secs <= 30, "negative TTL capped at 30 s");
+        assert!(front.get(&key).is_none(), "get() hides negative entries");
+    }
+
+    #[test]
     fn test_dns_snoop_learned_is_hard_capped() {
         let mut snoop = DnsSnoop::default();
         // 140 answers x 32 distinct public IPs each = 4480 learned
@@ -2167,7 +2786,12 @@ mod tests {
                 .collect();
             let response =
                 crate::netstack::dns::build_response(&query, &answers).expect("response builds");
-            snoop.note_response(&snoop_answer_key(src_port), &response, "tunnel-a");
+            snoop.note_response(
+                &snoop_answer_key(src_port),
+                &response,
+                "tunnel-a",
+                &DnsLruCache::new(2048),
+            );
         }
         assert!(
             snoop.learned.len() <= MAX_SNOOP_LEARNED,
@@ -2179,5 +2803,45 @@ mod tests {
             MAX_SNOOP_LEARNED,
             "fresh answers keep the map exactly at the cap"
         );
+    }
+    #[test]
+    fn test_dns_snoop_keeps_attribution_per_domain_for_shared_ip() {
+        let mut snoop = DnsSnoop::default();
+        let ip: IpAddr = "93.184.216.34".parse().unwrap();
+        snoop.learn_addresses("pinned.example", &[ip], 300, "tunnel-a");
+        // A second, different domain resolving to the same IP must not
+        // overwrite the first domain's attribution.
+        snoop.learn_addresses("other.example", &[ip], 300, "tunnel-b");
+        snoop
+            .rules
+            .push(("pinned.example".to_string(), "tunnel-pin".to_string()));
+        assert_eq!(
+            snoop.rule_tunnel_for(ip).as_deref(),
+            Some("tunnel-pin"),
+            "domain rule must still match after another domain learned the same IP"
+        );
+    }
+
+    #[test]
+    fn test_flow_table_remove_tunnel_clears_pins() {
+        let mut flows = FlowTable::default();
+        let key = FlowKey {
+            proto: PROTO_TCP,
+            src: "10.0.0.2".parse().unwrap(),
+            dst: "1.1.1.1".parse().unwrap(),
+            src_port: 40000,
+            dst_port: 443,
+        };
+        let route = |tunnel_id: &str| FlowRoute {
+            tunnel_id: tunnel_id.to_string(),
+            orig_src: "10.0.0.2".parse().unwrap(),
+            nat_src: "10.0.0.2".parse().unwrap(),
+        };
+        flows.insert(key, route("tunnel-a"));
+        flows.remove_tunnel("tunnel-a");
+        assert!(flows.lookup(&key).is_none());
+        flows.insert(key, route("tunnel-b"));
+        flows.remove_tunnel("tunnel-a");
+        assert!(flows.lookup(&key).is_some(), "unrelated tunnel pins stay");
     }
 }

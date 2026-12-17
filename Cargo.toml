@@ -1,5 +1,8 @@
 [workspace]
 members = ["crates/wpmulti-uniffi"]
+# The vendored gotatun fork is its own workspace and is referenced by path from
+# [dependencies] (no [patch] table).
+exclude = ["vendor"]
 
 [package]
 name = "wpmulti"
@@ -26,9 +29,9 @@ name = "performance"
 harness = false
 
 [dependencies]
-gotatun = { git = "https://github.com/pkok1099/gotatun", rev = "fe45d60530e1e624a27df57535dccd040afe30b9", features = ["device"], default-features = false }
-gotatun-crypto = { git = "https://github.com/pkok1099/gotatun", rev = "fe45d60530e1e624a27df57535dccd040afe30b9" }
-gotatun-packet = { git = "https://github.com/pkok1099/gotatun", rev = "fe45d60530e1e624a27df57535dccd040afe30b9" }
+gotatun = { path = "vendor/gotatun/gotatun", features = ["device"], default-features = false }
+gotatun-crypto = { path = "vendor/gotatun/gotatun-crypto" }
+gotatun-packet = { path = "vendor/gotatun/gotatun-packet" }
 tokio = { version = "1.43.0", features = ["full"] }
 x25519-dalek = { version = "3.0", features = ["static_secrets", "reusable_secrets", "serde"] }
 ipnetwork = { version = "0.21.1", features = ["serde"] }
@@ -61,6 +64,14 @@ serde_json = "1.0"
 rand = "0.10.4"
 zerocopy = { version = "0.8.27", features = ["derive", "std"] }
 eyre = "0.6.12"
+
+# The three gotatun crates above are vendored from pkok1099/gotatun at
+# rev fe45d60 (own workspace under vendor/gotatun) and referenced by path so
+# external consumers of the wpmulti crate resolve the same fork. Local
+# changes: DeviceBuilder::unbuffered_ip_pair, reusable safe UDP receive
+# scratch buffer across suspend/resume, separate send/receive batch sizes,
+# dropping device/peer locks before blocking sends, and resume recovery.
+# The complete local diff is documented in docs/gotatun-fork.patch.
 
 [features]
 default = ["aws-lc-rs"]

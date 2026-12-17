@@ -45,8 +45,10 @@ fn write_scalar_gauge(out: &mut String, name: &str, help: &str, value: usize) {
     let _ = writeln!(out, "{name} {value}");
 }
 
-fn escape_prometheus_label(val: &str) -> String {
-    let mut out = String::with_capacity(val.len());
+/// Append `val` escaped for a Prometheus label value directly into `out`:
+/// one label per tunnel per metric family used to allocate a fresh
+/// `String` for every line (12 x N allocations per scrape).
+fn push_escaped_prometheus_label(out: &mut String, val: &str) {
     for ch in val.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -57,7 +59,6 @@ fn escape_prometheus_label(val: &str) -> String {
             other => out.push(other),
         }
     }
-    out
 }
 
 fn write_tunnel_metric<T: std::fmt::Display>(
@@ -72,8 +73,9 @@ fn write_tunnel_metric<T: std::fmt::Display>(
     let _ = writeln!(out, "# TYPE {name} {metric_type}");
     for entry in entries {
         let val = val_fn(entry);
-        let escaped_id = escape_prometheus_label(&entry.id);
-        let _ = writeln!(out, "{name}{{tunnel_id=\"{escaped_id}\"}} {val}");
+        let _ = write!(out, "{name}{{tunnel_id=\"");
+        push_escaped_prometheus_label(out, &entry.id);
+        let _ = writeln!(out, "\"}} {val}");
     }
 }
 

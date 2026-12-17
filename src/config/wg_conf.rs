@@ -65,6 +65,19 @@ pub(crate) fn open_no_follow(path: &Path) -> Result<std::fs::File, std::io::Erro
     opts.open(path)
 }
 
+/// Real UID of this process, read from `/proc/self/status` (unsafe
+/// `getuid` is forbidden by the crate's `unsafe_code = "forbid"`).
+#[cfg(unix)]
+fn process_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
 /// Open `path` without following a symlink, verify the opened inode with
 /// post-open `fstat`, and read it under [`MAX_WG_CONF_SIZE`].
 pub(crate) fn read_wg_conf_bounded(path: &Path) -> Result<String, WgConfError> {
@@ -78,6 +91,32 @@ pub(crate) fn read_wg_conf_bounded(path: &Path) -> Result<String, WgConfError> {
             std::io::ErrorKind::InvalidInput,
             format!("'{}' is not a regular file", path.display()),
         )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let file_uid = meta.uid();
+        match process_uid() {
+            Some(uid) if file_uid == uid || file_uid == 0 => {}
+            Some(uid) => {
+                return Err(WgConfError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "'{}' is owned by uid {file_uid} (process uid {uid}); refusing attacker-owned tunnel config",
+                        path.display()
+                    ),
+                )));
+            }
+            None => {
+                return Err(WgConfError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "cannot determine process uid; refusing tunnel config '{}'",
+                        path.display()
+                    ),
+                )));
+            }
+        }
     }
     if meta.len() > MAX_WG_CONF_SIZE as u64 {
         return Err(WgConfError::InputTooLarge {

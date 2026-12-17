@@ -184,20 +184,22 @@ impl std::fmt::Debug for StackInner {
 
 /// DNS configuration for a virtual network stack.
 ///
-/// `shared_cache` is the cache this stack's resolver uses. The daemon
-/// gives each tunnel its own cache ([`StackDnsConfig::new`]), so a
-/// resolution learned through one tunnel is never served to another
-/// tunnel's clients (audit run-3 #4, shared-cache timing oracle);
-/// sharing is kept inside one tunnel only. [`StackDnsConfig::with_shared_cache`]
-/// shares one explicitly supplied cache between stacks, for tests.
+/// `shared_cache` is the cache this stack's resolver uses. The
+/// lifecycle hands every tunnel boot the same shared front cache
+/// ([`StackDnsConfig::with_shared_cache`]), so an answer learned
+/// through one tunnel is reusable through another with the same
+/// upstream scope — a deliberate reversal of the audit run-3 #4
+/// per-tunnel separation, with upstream-scope keying as mitigation.
+/// [`StackDnsConfig::new`] still builds a private cache for tests
+/// and local stacks.
 #[derive(Debug)]
 pub struct StackDnsConfig {
     /// Fallback DNS server used when the tunnel `.conf` omits `DNS`.
     pub fallback: SocketAddr,
     /// Resolution strategy (`TunnelOnly`, `TunnelFirst`, `Host`).
     pub strategy: crate::config::toml_config::DnsStrategy,
-    /// DNS cache this stack's resolver uses (private per stack, unless
-    /// built with [`StackDnsConfig::with_shared_cache`]).
+    /// DNS cache this stack's resolver uses (the shared front cache
+    /// in production; private when built with [`StackDnsConfig::new`]).
     pub shared_cache: Arc<DnsLruCache>,
 }
 
@@ -212,8 +214,8 @@ impl StackDnsConfig {
     }
 
     /// Build DNS config sharing one explicitly supplied cache with
-    /// other stacks built from the same instance (tests only; the
-    /// daemon gives each tunnel its own cache — see [`StackDnsConfig`]).
+    /// other stacks built from the same instance (the lifecycle's
+    /// front cache in production — see [`StackDnsConfig`]).
     pub const fn with_shared_cache(
         fallback: SocketAddr,
         strategy: crate::config::toml_config::DnsStrategy,
@@ -371,9 +373,30 @@ fn select_local_ip(
 pub(crate) fn reject_loopback_dst(dst: SocketAddr) -> io::Result<()> {
     let loopback = match dst.ip() {
         IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map_or_else(|| v6.is_loopback(), |v4| v4.is_loopback()),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                true
+            } else if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback()
+            } else {
+                // IPv4-compatible ::a.b.c.d (::/96): treat an embedded
+                // loopback IPv4 as loopback too.
+                let segs = v6.segments();
+                segs[0] == 0
+                    && segs[1] == 0
+                    && segs[2] == 0
+                    && segs[3] == 0
+                    && segs[4] == 0
+                    && segs[5] == 0
+                    && Ipv4Addr::new(
+                        v6.octets()[12],
+                        v6.octets()[13],
+                        v6.octets()[14],
+                        v6.octets()[15],
+                    )
+                    .is_loopback()
+            }
+        }
     };
     if loopback {
         return Err(io::Error::new(

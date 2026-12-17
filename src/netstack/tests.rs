@@ -416,6 +416,30 @@ fn test_bridge_syn_retransmit_counter() {
     assert_eq!(counters.snapshot().syn_retransmits, 2);
 }
 
+#[test]
+fn test_bridge_syn_map_stays_bounded_above_cap() {
+    let (bridge, _ip_send, _ip_recv) = VirtualTunBridge::new(DEFAULT_MTU, 128);
+    let counters = bridge.counters();
+    let cap = crate::netstack::bridge::MAX_REMEMBERED_SYNS;
+
+    // More new dials than the map can hold: the generation rotates, so a
+    // later SYN never pays a scan that grows with the connection rate.
+    for i in 0..(cap * 3) {
+        let port = 49152 + (i % 14000) as u16;
+        counters.note_outgoing_packet(&syn_v4(port, i as u32));
+    }
+    assert!(
+        counters.remembered_syns() <= cap,
+        "remembered SYN map must stay bounded at {cap}"
+    );
+
+    // The most recent dial is still tracked, so its retransmit counts.
+    let last = cap * 3 - 1;
+    let port = 49152 + (last % 14000) as u16;
+    counters.note_outgoing_packet(&syn_v4(port, last as u32));
+    assert_eq!(counters.snapshot().syn_retransmits, 1);
+}
+
 #[tokio::test]
 async fn test_bridge_tx_full_stall_episode_counts_once_per_episode() {
     use gotatun::tun::IpRecv;
@@ -862,12 +886,11 @@ fn test_udp_retransmit_wait_until_clamps_to_deadline() {
     );
 }
 
-/// Per-stack DNS cache scoping (audit run-3 #4): replaces
-/// `test_shared_dns_cache_across_stacks`, which asserted the
-/// daemon-wide sharing this fix removes. Two stacks built the way the
-/// daemon builds tunnel stacks — each with its own private cache
-/// ([`StackDnsConfig::new`]) — must not share entries, even with the
-/// same upstream: a resolution learned via A must not be served to B.
+/// Private-cache construction ([`StackDnsConfig::new`], used by
+/// tests and local stacks) still isolates entries: two stacks with
+/// separate cache instances must not share, even with the same
+/// upstream. Production tunnel boots instead share the front cache
+/// (see `test_front_dns_cache_shared_across_stacks`).
 #[tokio::test]
 async fn test_dns_cache_scoped_per_stack() {
     use crate::config::toml_config::DnsStrategy;
@@ -3180,10 +3203,14 @@ async fn test_doh_exchange_http() {
         socket.flush().await.unwrap();
     });
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let message = crate::netstack::doh::exchange_http(&mut stream, &query)
+    let (message, connection_close) = crate::netstack::doh::exchange_http(&mut stream, &query)
         .await
         .expect("DoH exchange succeeds");
     assert_eq!(message, response_msg, "exchange returns the DNS message");
+    assert!(
+        !connection_close,
+        "keep-alive response keeps the pooled connection"
+    );
     server.abort();
 }
 
@@ -3223,6 +3250,65 @@ async fn test_doh_tls_failure_is_distinguished_from_transient() {
     assert!(
         client.resolve("example.com", QueryType::A).await.is_none(),
         "plain resolve still collapses failures to None"
+    );
+}
+
+#[tokio::test]
+async fn test_doh_front_cache_survives_client_recreation() {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use crate::netstack::dns::{DnsLruCache, front_dns_cache_key};
+    use crate::netstack::doh::{DOH_CACHE_SCOPE, DohClient, DohTcpConnector};
+    use crate::proxy::router::DynStream;
+
+    /// Connector that always fails: any upstream attempt is visible
+    /// as a failure, so a successful resolve can only be a cache hit.
+    struct FailingConnector;
+
+    impl DohTcpConnector for FailingConnector {
+        fn connect(
+            &self,
+            _dst: std::net::SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = std::io::Result<DynStream>> + Send>> {
+            Box::pin(async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no tunnel in test",
+                ))
+            })
+        }
+    }
+
+    let front = std::sync::Arc::new(DnsLruCache::new(2048));
+    let key = front_dns_cache_key(DOH_CACHE_SCOPE, "example.com", QueryType::A);
+    front.insert_exact(&key, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))], 300);
+
+    // First client serves from the injected front cache.
+    let first = DohClient::new_with_cache(
+        std::sync::Arc::new(FailingConnector),
+        std::sync::Arc::clone(&front),
+    )
+    .unwrap();
+    let answer = first.resolve("example.com", QueryType::A).await;
+    assert_eq!(
+        answer.map(|(ips, _)| ips),
+        Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+    );
+    drop(first);
+
+    // Recreating the client (DoH toggle / TUN attach) keeps the
+    // cache warm: the second client also answers without upstream.
+    let second = DohClient::new_with_cache(
+        std::sync::Arc::new(FailingConnector),
+        std::sync::Arc::clone(&front),
+    )
+    .unwrap();
+    let answer = second.resolve("example.com", QueryType::A).await;
+    assert_eq!(
+        answer.map(|(ips, _)| ips),
+        Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+        "front cache must survive DohClient recreation"
     );
 }
 
@@ -3529,8 +3615,9 @@ async fn test_tun_doh_answer_concurrency_bounded() {
         assert!(started.is_ok(), "answer task {i} must start");
     }
 
-    // One more query: no permit is left, so it must fall through to
-    // normal routing instead of spawning a 33rd task.
+    // One more query: no permit is left. With a DoH resolver installed
+    // it must be dropped (fail closed), never routed as plaintext DNS,
+    // and no 33rd task may spawn.
     let query = build_query("example.com", QueryType::A, 0x4000).unwrap();
     let query_packet = tun_test_udp_packet([10, 0, 0, 2], [1, 1, 1, 1], 12400, 53, &query);
     peer.write_all(&query_packet)
@@ -3538,8 +3625,8 @@ async fn test_tun_doh_answer_concurrency_bounded() {
     assert!(
         tokio::time::timeout(Duration::from_millis(500), recv_a.recv(&mut pool))
             .await
-            .is_ok(),
-        "query past the answer limit must route through the tunnel instead of spawning"
+            .is_err(),
+        "query past the answer limit with a DoH resolver must be dropped, not forwarded as plaintext"
     );
     assert_eq!(
         count.load(std::sync::atomic::Ordering::SeqCst),
@@ -3853,29 +3940,27 @@ async fn mock_dns_answer_once(
     ip_send.send(ip_reply).await.unwrap();
 }
 
-/// Run-3 validation #4: per-stack DNS cache scoping (fingerprint
-/// `netstack/dns:shared-cache-timing-oracle-across-proxy-clients`).
+/// Front-cache sharing across stacks (operator decision 2026-12-16,
+/// deliberately reversing audit run-3 #4 per-stack separation).
 ///
-/// Two stacks, same upstream 1.1.1.1:53. Stack A resolves
-/// example.com via its mock responder; stack B must NOT be served
-/// from A's entry: B has no responder, only an observer that records
-/// whether B sends a fresh upstream query. A cache hit for B would
-/// send no query at all — the timing oracle the finding describes.
+/// Two stacks, same upstream 1.1.1.1:53, one shared front cache —
+/// the way the lifecycle now builds tunnel boots. Stack A resolves
+/// example.com via its mock responder; stack B must be served from
+/// A's entry without sending any upstream query of its own.
 #[tokio::test]
-async fn test_dns_cache_scoped_per_stack_queries_own_upstream() {
+async fn test_front_dns_cache_shared_across_stacks() {
     use crate::config::toml_config::DnsStrategy;
 
-    // Post-fix daemon construction: each stack gets its own private
-    // cache (StackDnsConfig::new), so B can never be served from A's
-    // entry. (With the pre-fix shared cache this test failed: B was
-    // served from A's entry without any upstream query.)
-    let dns_a = StackDnsConfig::new(
+    let front = std::sync::Arc::new(crate::netstack::dns::DnsLruCache::new(2048));
+    let dns_a = StackDnsConfig::with_shared_cache(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
         DnsStrategy::TunnelOnly,
+        std::sync::Arc::clone(&front),
     );
-    let dns_b = StackDnsConfig::new(
+    let dns_b = StackDnsConfig::with_shared_cache(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
         DnsStrategy::TunnelOnly,
+        front,
     );
 
     let config = make_test_config("10.2.0.2/32", None);
@@ -3905,28 +3990,19 @@ async fn test_dns_cache_scoped_per_stack_queries_own_upstream() {
     // with 93.184.216.34, then exits.
     let responder_task = tokio::spawn(mock_dns_answer_once(ip_recv_a, ip_send_a));
 
-    // Observer on stack B's bridge: records whether B sends a fresh
-    // upstream DNS query (it never answers, so B's resolve fails).
+    // Observer on stack B's bridge: records whether B sends any
+    // upstream DNS query. A front-cache hit must send none.
     let observer_task = tokio::spawn(async move {
         use gotatun::tun::IpRecv;
-        use zerocopy::IntoBytes;
 
         let mut pool = gotatun::packet::PacketBufPool::<4096>::new(16);
-        let mut packets = ip_recv_b.recv(&mut pool).await.unwrap();
-        let pkt = packets.next().unwrap();
-        let raw = (*pkt).as_bytes();
-
-        let parsed = etherparse::SlicedPacket::from_ip(raw).unwrap();
-        match &parsed.transport {
-            Some(etherparse::TransportSlice::Udp(u)) => {
-                assert_eq!(
-                    u.destination_port(),
-                    53,
-                    "stack B must send a DNS query to its upstream"
-                );
-            }
-            _ => panic!("expected udp"),
-        }
+        let sent = tokio::time::timeout(Duration::from_millis(300), ip_recv_b.recv(&mut pool))
+            .await
+            .is_ok();
+        assert!(
+            !sent,
+            "stack B must not query upstream on a front-cache hit"
+        );
     });
 
     // First resolution via A: queries the mock DNS, populates the cache.
@@ -3940,23 +4016,17 @@ async fn test_dns_cache_scoped_per_stack_queries_own_upstream() {
     let cached_a = stack_a.resolve_in_tunnel("example.com").await.unwrap();
     assert_eq!(cached_a, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
 
-    // Resolution via B: must miss — no answer on its bridge — and
-    // must send a fresh upstream query of its own instead of being
-    // served from A's cache entry.
+    // Resolution via B: served from the shared front cache entry A
+    // learned, with no responder on B's bridge and no query sent.
     let resolved_b = tokio::time::timeout(
         Duration::from_secs(5),
         stack_b.resolve_in_tunnel("example.com"),
     )
     .await
-    .expect("stack B resolution must finish within the timeout");
-    assert!(
-        resolved_b.is_err(),
-        "stack B must not be served from stack A's cache entry"
-    );
-    tokio::time::timeout(Duration::from_secs(2), observer_task)
-        .await
-        .expect("stack B must send a fresh upstream query")
-        .unwrap();
+    .expect("stack B resolution must finish within the timeout")
+    .expect("stack B must be served from the shared front cache");
+    assert_eq!(resolved_b, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+    observer_task.await.unwrap();
 
     stack_a.close().await;
     stack_b.close().await;

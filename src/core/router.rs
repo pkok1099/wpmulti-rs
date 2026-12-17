@@ -17,12 +17,15 @@ use std::time::Duration;
 use parking_lot::RwLock;
 
 use crate::config::{AuthMode, IpMode, PoolStrategy, SharedListenerSettings, TunnelPoolSelection};
-use crate::core::health::HealthStatus;
-use crate::core::lifecycle::{GuardedTunnelTarget, LifecycleController, handshake_is_fresh};
-use crate::core::registry::{TunnelEntry, TunnelRegistry};
+use crate::core::health::{HealthStatus, TunnelHealthTracker};
+use crate::core::lifecycle::{
+    GuardedTunnelTarget, LifecycleController, TunnelConnGuard, handshake_is_fresh,
+};
+use crate::core::registry::{ActiveTunnel, TunnelEntry, TunnelRegistry};
 use crate::core::selection::{WarmList, dormant_jitter_ms, score_entry};
 use crate::proxy::router::{
-    AuthChecker, SHARED_FAILED_AUTH_LIMITER, constant_time_eq_str, credentials_match,
+    AuthChecker, SHARED_FAILED_AUTH_LIMITER, auth_credential_scope, constant_time_eq_str,
+    credentials_match, tunnel_auth_scope,
 };
 use crate::proxy::{
     DynStream, PoolKeyword, ProxyAuthError, ProxyTunnelTarget, ProxyUdpSocket, TunnelRouter,
@@ -35,6 +38,50 @@ use crate::proxy::{
 /// pool falls back to the scan, which is the correct behaviour when
 /// almost nothing is routable.
 const P2C_DRAWS: usize = 12;
+
+/// A selected tunnel plus whether this selection actually claimed the
+/// tunnel's `HalfOpen` trial slot. Only a claimed slot may be released
+/// (audit run-1 #58, #62, #70).
+#[derive(Debug, Clone)]
+struct ClaimedSelection {
+    id: String,
+    trial_claimed: bool,
+}
+
+/// RAII lease over a trial slot claimed by selection. Releases the slot
+/// if dropped before it is transferred to the `GuardedTunnelTarget`,
+/// covering cancellation while `get_or_activate` is awaited (audit
+/// run-1 #70).
+struct TrialSlotGuard {
+    health: Arc<TunnelHealthTracker>,
+    claimed: bool,
+    armed: bool,
+}
+
+impl TrialSlotGuard {
+    const fn new(health: Arc<TunnelHealthTracker>, claimed: bool) -> Self {
+        Self {
+            health,
+            claimed,
+            armed: true,
+        }
+    }
+
+    /// Stop automatic release and report whether this lease owned the
+    /// slot (the target being built now owns it).
+    const fn disarm(&mut self) -> bool {
+        self.armed = false;
+        self.claimed
+    }
+}
+
+impl Drop for TrialSlotGuard {
+    fn drop(&mut self) {
+        if self.armed && self.claimed {
+            self.health.release_trial_slot();
+        }
+    }
+}
 
 /// Multi-tenant proxy router for shared listener ports.
 #[derive(Debug)]
@@ -296,10 +343,15 @@ impl MultiTenantRouter {
         })
     }
 
-    fn try_claim_candidate(&self, id: &str) -> bool {
-        self.registry
-            .get(id)
-            .is_some_and(|entry| !entry.is_disabled() && entry.health.is_routable())
+    /// Atomically check whether `id` may be selected, returning whether
+    /// this call claimed its `HalfOpen` trial slot. `None` means the
+    /// tunnel is disabled or not routable.
+    fn claim_candidate(&self, id: &str) -> Option<bool> {
+        let entry = self.registry.get(id)?;
+        if entry.is_disabled() {
+            return None;
+        }
+        entry.health.try_claim_routable()
     }
 
     /// Release a `HalfOpen` trial slot claimed during selection (e.g.
@@ -311,7 +363,18 @@ impl MultiTenantRouter {
         }
     }
 
-    fn claim_from_healthy(&self, healthy: &[&String], start_idx: usize) -> io::Result<String> {
+    /// Release a selection's trial slot only when that selection owns it.
+    fn release_claimed(&self, selection: &ClaimedSelection) {
+        if selection.trial_claimed {
+            self.release_trial(&selection.id);
+        }
+    }
+
+    fn claim_from_healthy(
+        &self,
+        healthy: &[&String],
+        start_idx: usize,
+    ) -> io::Result<ClaimedSelection> {
         if healthy.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -321,9 +384,12 @@ impl MultiTenantRouter {
         for offset in 0..healthy.len() {
             let idx = (start_idx + offset) % healthy.len();
             if let Some(&id) = healthy.get(idx)
-                && self.try_claim_candidate(id)
+                && let Some(trial_claimed) = self.claim_candidate(id)
             {
-                return Ok(id.clone());
+                return Ok(ClaimedSelection {
+                    id: id.clone(),
+                    trial_claimed,
+                });
             }
         }
         Err(io::Error::new(
@@ -342,9 +408,9 @@ impl MultiTenantRouter {
         &self,
         keyword: PoolKeyword,
         candidates: &[String],
-    ) -> io::Result<String> {
+    ) -> io::Result<ClaimedSelection> {
         if keyword == PoolKeyword::Auto {
-            return self.select_p2c(Some(candidates));
+            return self.select_p2c_claimed(Some(candidates));
         }
         let healthy = self.filter_healthy_candidates(candidates);
         if healthy.is_empty() {
@@ -365,11 +431,11 @@ impl MultiTenantRouter {
             }
             PoolKeyword::LeastConn => self.select_least_conn_refs(&healthy),
             // Handled by the early return above; kept for exhaustiveness.
-            PoolKeyword::Auto => self.select_p2c(Some(candidates)),
+            PoolKeyword::Auto => self.select_p2c_claimed(Some(candidates)),
         }
     }
 
-    fn select_least_conn_registry(&self, entries: &[Arc<TunnelEntry>]) -> Option<String> {
+    fn select_least_conn_registry(&self, entries: &[Arc<TunnelEntry>]) -> Option<ClaimedSelection> {
         let pool = preferred_entries(entries);
         if pool.is_empty() {
             return None;
@@ -379,16 +445,20 @@ impl MultiTenantRouter {
             .map(|e| (e.stats.active_conns.load(Ordering::Relaxed), e.id.as_str()))
             .collect();
         candidates.sort_by_key(|(conns, _)| *conns);
-        candidates
-            .into_iter()
-            .find_map(|(_, id)| self.try_claim_candidate(id).then(|| id.to_string()))
+        candidates.into_iter().find_map(|(_, id)| {
+            let trial_claimed = self.claim_candidate(id)?;
+            Some(ClaimedSelection {
+                id: id.to_string(),
+                trial_claimed,
+            })
+        })
     }
 
     fn select_rr_or_random_registry(
         &self,
         entries: &[Arc<TunnelEntry>],
         is_random: bool,
-    ) -> Option<String> {
+    ) -> Option<ClaimedSelection> {
         let pool = preferred_entries(entries);
         if pool.is_empty() {
             return None;
@@ -402,18 +472,21 @@ impl MultiTenantRouter {
             let idx = (start_idx + offset) % pool.len();
             if let Some(entry) = pool.get(idx)
                 && !entry.is_disabled()
-                && entry.health.is_routable()
+                && let Some(trial_claimed) = entry.health.try_claim_routable()
             {
-                return Some(entry.id.clone());
+                return Some(ClaimedSelection {
+                    id: entry.id.clone(),
+                    trial_claimed,
+                });
             }
         }
         None
     }
 
     /// Select a tunnel ID directly from the registry without candidate vector or HashMap lookups.
-    fn select_by_keyword_registry(&self, keyword: PoolKeyword) -> io::Result<String> {
+    fn select_by_keyword_registry(&self, keyword: PoolKeyword) -> io::Result<ClaimedSelection> {
         if keyword == PoolKeyword::Auto {
-            return self.select_p2c(None);
+            return self.select_p2c_claimed(None);
         }
         let entries = self.registry.all_entries();
         if entries.is_empty() {
@@ -440,7 +513,7 @@ impl MultiTenantRouter {
     }
 
     /// Select a candidate tunnel with lowest active connections among healthy candidates.
-    fn select_least_conn_refs(&self, healthy: &[&String]) -> io::Result<String> {
+    fn select_least_conn_refs(&self, healthy: &[&String]) -> io::Result<ClaimedSelection> {
         let mut ranked: Vec<(usize, &String)> = healthy
             .iter()
             .filter_map(|&id| {
@@ -452,8 +525,11 @@ impl MultiTenantRouter {
         ranked.sort_by_key(|(conns, _)| *conns);
 
         for (_, id) in ranked {
-            if self.try_claim_candidate(id) {
-                return Ok(id.clone());
+            if let Some(trial_claimed) = self.claim_candidate(id) {
+                return Ok(ClaimedSelection {
+                    id: id.clone(),
+                    trial_claimed,
+                });
             }
         }
 
@@ -485,41 +561,57 @@ impl MultiTenantRouter {
     /// tiered scan — the only full-pool scan on this path, and only
     /// in that degraded case. It preserves the old "no healthy
     /// tunnels" error instead of inventing a new one.
+    #[cfg(test)]
     pub(crate) fn select_p2c(&self, allowed: Option<&[String]>) -> io::Result<String> {
+        self.select_p2c_claimed(allowed)
+            .map(|selection| selection.id)
+    }
+
+    /// [`Self::select_p2c`] that reports whether the winner claimed the
+    /// tunnel's `HalfOpen` trial slot.
+    fn select_p2c_claimed(&self, allowed: Option<&[String]>) -> io::Result<ClaimedSelection> {
         let now_secs = now_unix_secs();
-        let best: Option<(f64, String)> = if let Some(id) = self.warm_list.pick()
-            && self.try_claim_candidate(&id)
+        let best: Option<(f64, ClaimedSelection)> = if let Some(id) = self.warm_list.pick()
+            && allowed.is_none_or(|ids| ids.iter().any(|a| a == &id))
+            && let Some(trial_claimed) = self.claim_candidate(&id)
         {
-            Some((self.score_of(&id, now_secs), id))
+            Some((
+                self.score_of(&id, now_secs),
+                ClaimedSelection { id, trial_claimed },
+            ))
         } else {
             None
         };
-        let mut second: Option<(f64, String)> = None;
+        let mut second: Option<(f64, ClaimedSelection)> = None;
         for _ in 0..P2C_DRAWS {
             let Some(id) = self.draw_random_id(allowed) else {
                 break;
             };
-            if best.as_ref().is_some_and(|(_, best_id)| best_id == &id) {
+            if best.as_ref().is_some_and(|(_, best)| best.id == id) {
                 continue;
             }
-            if !self.try_claim_candidate(&id) {
+            let Some(trial_claimed) = self.claim_candidate(&id) else {
                 continue;
-            }
-            second = Some((self.score_of(&id, now_secs), id));
+            };
+            second = Some((
+                self.score_of(&id, now_secs),
+                ClaimedSelection { id, trial_claimed },
+            ));
             break;
         }
         match (best, second) {
             (Some((a_score, a)), Some((b_score, b))) => {
                 // The loser claimed a `HalfOpen` trial slot in
-                // `try_claim_candidate` but will never be used: release
+                // `claim_candidate` but will never be used: release
                 // it here, or it stays unroutable — and skipped by the
-                // prober — with no timeout (audit run-3 #3). The winner
-                // keeps its slot for the caller, as before.
+                // prober — with no timeout (audit run-3 #3). Only a
+                // claimed slot is released; a Healthy loser owns no
+                // slot and must not clear another request's claim.
                 if b_score < a_score {
-                    self.release_trial(&a);
+                    self.release_claimed(&a);
                     Ok(b)
                 } else {
-                    self.release_trial(&b);
+                    self.release_claimed(&b);
                     Ok(a)
                 }
             }
@@ -544,7 +636,7 @@ impl MultiTenantRouter {
 
     /// Degraded-pool fallback for [`Self::select_p2c`]: tiered scan
     /// over the allowed candidates, claiming the first routable one.
-    fn fallback_scan_select(&self, allowed: Option<&[String]>) -> io::Result<String> {
+    fn fallback_scan_select(&self, allowed: Option<&[String]>) -> io::Result<ClaimedSelection> {
         let candidates: Vec<String> =
             allowed.map_or_else(|| self.registry.all_ids(), ToOwned::to_owned);
         let healthy = self.filter_healthy_candidates(&candidates);
@@ -588,7 +680,7 @@ impl MultiTenantRouter {
     /// happen, so it gets the latency-aware selector, while the
     /// explicit `round-robin` / `random` / `least-conn` keywords
     /// still offer the historic strategies on demand.
-    fn select_default_pool_slice(&self, candidates: &[String]) -> io::Result<String> {
+    fn select_default_pool_slice(&self, candidates: &[String]) -> io::Result<ClaimedSelection> {
         if candidates.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -600,8 +692,11 @@ impl MultiTenantRouter {
             PoolStrategy::Fallback => {
                 // True priority fallback: select first routable candidate in sequence
                 for id in candidates {
-                    if self.try_claim_candidate(id) {
-                        return Ok(id.clone());
+                    if let Some(trial_claimed) = self.claim_candidate(id) {
+                        return Ok(ClaimedSelection {
+                            id: id.clone(),
+                            trial_claimed,
+                        });
                     }
                 }
                 Err(io::Error::new(
@@ -610,18 +705,18 @@ impl MultiTenantRouter {
                 ))
             }
             PoolStrategy::RoundRobin | PoolStrategy::Random | PoolStrategy::LeastConn => {
-                self.select_p2c(Some(candidates))
+                self.select_p2c_claimed(Some(candidates))
             }
         }
     }
 
     /// Select a tunnel ID using default pool strategy from registry directly.
-    fn select_default_pool_registry(&self) -> io::Result<String> {
+    fn select_default_pool_registry(&self) -> io::Result<ClaimedSelection> {
         if self.default_strategy == PoolStrategy::Fallback {
             let candidates = self.registry.all_ids();
             self.select_default_pool_slice(&candidates)
         } else {
-            self.select_p2c(None)
+            self.select_p2c_claimed(None)
         }
     }
 }
@@ -778,11 +873,24 @@ pub(crate) fn escape_log_value(value: &str) -> String {
     out
 }
 
+/// Candidates still eligible for a selector after `failed` IDs were tried.
+fn candidates_excluding(
+    allowed: Option<&[String]>,
+    all_ids: &[String],
+    failed: &[String],
+) -> Vec<String> {
+    allowed
+        .map_or_else(|| all_ids.to_vec(), ToOwned::to_owned)
+        .into_iter()
+        .filter(|id| !failed.contains(id))
+        .collect()
+}
+
 fn resolve_selector(
     router: &MultiTenantRouter,
     selector: &TunnelSelector,
     allowed_guard: Option<&[String]>,
-) -> io::Result<String> {
+) -> io::Result<ClaimedSelection> {
     match selector {
         TunnelSelector::ById(id) => {
             if let Some(allowed) = allowed_guard
@@ -793,13 +901,26 @@ fn resolve_selector(
                     format!("tunnel '{}' not allowed in this pool", escape_log_value(id)),
                 ));
             }
-            if router.registry.get(id).is_none() {
+            let Some(entry) = router.registry.get(id) else {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("tunnel '{}' not found in registry", escape_log_value(id)),
                 ));
-            }
-            Ok(id.clone())
+            };
+            // A ById selection must respect the same health gate as the
+            // pool selectors: a Dead or cooling-down tunnel is not
+            // routable, and a HalfOpen tunnel's single trial slot must
+            // be atomically claimed (audit run-1 #62).
+            let Some(trial_claimed) = entry.health.try_claim_routable() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "no healthy tunnels available in pool",
+                ));
+            };
+            Ok(ClaimedSelection {
+                id: id.clone(),
+                trial_claimed,
+            })
         }
         TunnelSelector::ByKeyword(keyword) => allowed_guard.map_or_else(
             || router.select_by_keyword_registry(*keyword),
@@ -808,18 +929,28 @@ fn resolve_selector(
         TunnelSelector::ByTag(tag) => {
             let matched = allowed_guard.map_or_else(
                 || {
-                    router
-                        .registry
-                        .all_entries()
-                        .into_iter()
-                        .find(|e| e.id.contains(tag) && !e.is_disabled() && e.health.is_routable())
-                        .map(|e| e.id.clone())
+                    router.registry.all_entries().into_iter().find_map(|e| {
+                        if !e.id.contains(tag) || e.is_disabled() {
+                            return None;
+                        }
+                        let trial_claimed = e.health.try_claim_routable()?;
+                        Some(ClaimedSelection {
+                            id: e.id.clone(),
+                            trial_claimed,
+                        })
+                    })
                 },
                 |allowed| {
-                    allowed
-                        .iter()
-                        .find(|id| id.contains(tag) && router.try_claim_candidate(id))
-                        .cloned()
+                    allowed.iter().find_map(|id| {
+                        if !id.contains(tag) {
+                            return None;
+                        }
+                        let trial_claimed = router.claim_candidate(id)?;
+                        Some(ClaimedSelection {
+                            id: id.clone(),
+                            trial_claimed,
+                        })
+                    })
                 },
             );
             matched.ok_or_else(|| {
@@ -864,6 +995,20 @@ impl TunnelRouter for MultiTenantRouter {
         self.auth_mode == AuthMode::PerTunnel && !matches!(selector, TunnelSelector::ById(_))
     }
 
+    fn failed_auth_scope(&self, username: &str) -> String {
+        match self.auth_mode {
+            AuthMode::Global => "global".to_string(),
+            AuthMode::PerTunnel => {
+                if self.per_tunnel_passwords.read().contains_key(username) {
+                    tunnel_auth_scope(username)
+                } else {
+                    "global".to_string()
+                }
+            }
+            AuthMode::None => auth_credential_scope(username),
+        }
+    }
+
     fn select_tunnel<'a>(
         &'a self,
         selector: &'a TunnelSelector,
@@ -872,6 +1017,10 @@ impl TunnelRouter for MultiTenantRouter {
         self.select_tunnel_for_peer(selector, credentials, None)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "selection loop carries failover, per-tunnel password accounting, trial-slot release and warm-list seeding for every selector type"
+    )]
     fn select_tunnel_for_peer<'a>(
         &'a self,
         selector: &'a TunnelSelector,
@@ -887,97 +1036,117 @@ impl TunnelRouter for MultiTenantRouter {
             };
 
             let mut last_err = None;
-            let mut chosen = None;
+            let mut chosen: Option<(String, Arc<ActiveTunnel>, TunnelConnGuard, bool)> = None;
             let mut failed_ids: Vec<String> = Vec::new();
 
             for attempt in 0..max_attempts {
-                let candidate_override: Option<Vec<String>> = if failed_ids.is_empty() {
+                let candidate_override = if failed_ids.is_empty() {
                     None
                 } else {
-                    let base: Vec<String> = allowed_guard
-                        .as_deref()
-                        .map_or_else(|| self.registry.all_ids(), ToOwned::to_owned);
-                    let remaining: Vec<String> = base
-                        .into_iter()
-                        .filter(|id| !failed_ids.contains(id))
-                        .collect();
+                    let remaining = candidates_excluding(
+                        allowed_guard.as_deref(),
+                        &self.registry.all_ids(),
+                        &failed_ids,
+                    );
                     if remaining.is_empty() {
                         break;
                     }
                     Some(remaining)
                 };
                 let effective_allowed = candidate_override.as_deref().or(allowed_guard.as_deref());
-                let target_id = resolve_selector(self, selector, effective_allowed)?;
+                let selection = resolve_selector(self, selector, effective_allowed)?;
+                let target_id = selection.id.clone();
+                // Lease the claimed HalfOpen trial slot for the whole
+                // awaiting activation. If this future is cancelled while
+                // `get_or_activate` is pending (the timeout-replay dial
+                // task is aborted), the guard releases the slot instead
+                // of leaving the tunnel permanently unroutable (audit
+                // run-1 #70). It is disarmed only when the target that
+                // inherits ownership is built.
+                let mut trial_slot = self.registry.get(&target_id).map(|entry| {
+                    TrialSlotGuard::new(Arc::clone(&entry.health), selection.trial_claimed)
+                });
 
                 // Enforce the resolved tunnel's password before activating
-                // it: in PerTunnel mode a tag/keyword/default-pool selector
-                // must not open a password-protected tunnel with the global
-                // password (audit run-1,
-                // `proxy.auth.per-tunnel-password-bypass-via-tag-selector`).
-                // `authenticate` accepted the credentials only
-                // provisionally; this is the authoritative check, and a
-                // failure here is terminal — failing over to another tunnel
-                // with the same credentials would route the client to a
-                // tunnel it did not select. The error names no tunnel id,
-                // so a keyword selector cannot leak which tunnel was picked.
+                // it, reserving an in-flight attempt slot atomically so
+                // concurrent guesses cannot bypass the threshold (audit
+                // run-1 #45/#40). A pool/tag/keyword selector may draw a
+                // tunnel this client cannot open: skip it and try the next
+                // candidate; ById stays terminal. The error names no tunnel.
+                let auth_scope = tunnel_auth_scope(&target_id);
+                let mut auth_guard = if let (Some(ip), Some(_)) = (peer_ip, credentials) {
+                    let Some(guard) = SHARED_FAILED_AUTH_LIMITER.reserve_attempt(ip, &auth_scope)
+                    else {
+                        drop(trial_slot);
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "too many failed authentication attempts",
+                        ));
+                    };
+                    Some(guard)
+                } else {
+                    None
+                };
                 if self
                     .verify_chosen_tunnel_password(&target_id, credentials)
                     .is_err()
                 {
-                    // This rejection is a real wrong-password verdict, so it
-                    // must count against the source IP exactly like an
-                    // auth-time failure: the auth-time success was only
-                    // provisional for this selector (no `note_success`), and
-                    // without this record the per-tunnel password is
-                    // brute-forceable with unlimited, self-resetting guesses
-                    // (audit run-2,
-                    // `proxy.auth.per-tunnel-selection-check-unrate-limited`).
-                    // Only a presented credential is a guess; `None` keeps
-                    // the limiter's "anonymous requests are not counted"
-                    // rule.
-                    if let (Some(ip), Some(_)) = (peer_ip, credentials) {
-                        SHARED_FAILED_AUTH_LIMITER.note_failure(ip);
+                    if let Some(guard) = auth_guard.take() {
+                        guard.fail();
                     }
                     // The trial slot was claimed during selection
-                    // (`resolve_selector`); this path returns before any
-                    // `GuardedTunnelTarget` exists, so release the slot
-                    // here or the HalfOpen tunnel stays unroutable until
-                    // a probe or restart (audit run-1,
-                    // `lifecycle.halfopen-trial-slot-leak-on-password-verify`).
-                    // `ById` never claims a slot, so it releases none —
-                    // same guard as the activation-failure branch below.
-                    if !matches!(selector, TunnelSelector::ById(_))
-                        && let Some(entry) = self.registry.get(&target_id)
-                    {
-                        entry.health.release_trial_slot();
+                    // (`resolve_selector`, including the ById arm); this
+                    // path returns before any `GuardedTunnelTarget`
+                    // exists, so drop the lease here or the HalfOpen
+                    // tunnel stays unroutable until a probe or restart
+                    // (audit run-1,
+                    // `lifecycle.halfopen-trial-slot-leak-on-password-verify`,
+                    // #62, #58). The lease only releases a slot this
+                    // selection actually claimed.
+                    drop(trial_slot);
+                    let denied = || {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "invalid proxy credentials for the selected tunnel",
+                        )
+                    };
+                    if matches!(selector, TunnelSelector::ById(_)) {
+                        return Err(denied());
                     }
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "invalid proxy credentials for the selected tunnel",
-                    ));
+                    // A pool/tag/keyword selector may draw a tunnel this client
+                    // cannot open (e.g. a warm-list entry another client seeded):
+                    // try the next matching tunnel; the guess is still charged.
+                    failed_ids.push(target_id);
+                    last_err = Some(denied());
+                    if attempt + 1 < max_attempts {
+                        continue;
+                    }
+                    return Err(last_err.take().unwrap_or_else(denied));
                 }
 
-                if let (Some(ip), Some(_)) = (peer_ip, credentials) {
-                    // The authoritative check passed, so this is the verdict a
-                    // correct password earns: clear the source's record here,
-                    // because the provisional auth-time success deliberately
-                    // does not (see `defers_credential_check`). Without it a
-                    // peer behind NAT could never recover from five failures
-                    // accumulated by other clients on the same address.
-                    SHARED_FAILED_AUTH_LIMITER.note_success(ip);
+                if let Some(guard) = auth_guard.take() {
+                    guard.succeed();
+                }
+                if let (Some(ip), Some((username, _))) = (peer_ip, credentials) {
+                    SHARED_FAILED_AUTH_LIMITER
+                        .note_success_scoped(ip, &self.failed_auth_scope(username));
                 }
 
                 match self.lifecycle.get_or_activate(&target_id).await {
-                    Ok((active_tunnel, guard)) => {
-                        chosen = Some((target_id, active_tunnel, guard));
+                    Ok((active_tunnel, conn_guard)) => {
+                        // Transfer the claimed slot to the target that
+                        // will be constructed after the loop.
+                        let trial_owned = trial_slot
+                            .as_mut()
+                            .map_or(selection.trial_claimed, TrialSlotGuard::disarm);
+                        chosen = Some((target_id, active_tunnel, conn_guard, trial_owned));
                         break;
                     }
                     Err(e) => {
-                        if !matches!(selector, TunnelSelector::ById(_))
-                            && let Some(entry) = self.registry.get(&target_id)
-                        {
-                            entry.health.release_trial_slot();
-                        }
+                        // Activation failed: release the claimed slot
+                        // (including a ById claim, audit run-1 #62)
+                        // before the failover backoff.
+                        drop(trial_slot);
                         tracing::warn!(
                             "Tunnel '{}' activation failed (attempt {}/{}): {:?}",
                             target_id,
@@ -996,7 +1165,7 @@ impl TunnelRouter for MultiTenantRouter {
                 }
             }
 
-            let Some((target_id, active_tunnel, guard)) = chosen else {
+            let Some((target_id, active_tunnel, guard, trial_owned)) = chosen else {
                 return Err(last_err.unwrap_or_else(|| {
                     io::Error::other("tunnel activation failed after retries")
                 }));
@@ -1011,6 +1180,9 @@ impl TunnelRouter for MultiTenantRouter {
             } else {
                 GuardedTunnelTarget::new(active_tunnel, guard)
             };
+            // Only an owning target releases the trial slot on drop
+            // (audit run-1 #58).
+            guarded.set_trial_ownership(trial_owned);
             guarded.set_warm_list(Arc::clone(&self.warm_list));
             // A tunnel that is live right now joins the warm list at
             // once, so the next selection can draw it O(1) instead of
@@ -1152,21 +1324,45 @@ impl TunnelRouter for DedicatedTunnelRouter {
         // already verified by `authenticate`; there is nothing further
         // to check at selection time.
         Box::pin(async move {
-            let (active, guard) = self
-                .lifecycle
-                .get_or_activate(&self.tunnel_id)
-                .await
-                .map_err(|e| io::Error::other(format!("tunnel activation failed: {e:?}")))?;
+            // A dedicated router must enforce the same health gate and
+            // single-trial rule as the shared pool selectors: reject
+            // Dead/Unhealthy/claimed-HalfOpen tunnels and atomically
+            // claim the HalfOpen trial slot when one is free (audit
+            // run-1 #62).
+            let Some(entry) = self.lifecycle.registry().get(&self.tunnel_id) else {
+                return Err(io::Error::other(format!(
+                    "tunnel activation failed: tunnel '{}' not found",
+                    self.tunnel_id
+                )));
+            };
+            let Some(trial_claimed) = entry.health.try_claim_routable() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "no healthy tunnels available in pool",
+                ));
+            };
+            // Releasing lease covers cancellation while activation is
+            // awaited (audit run-1 #70) and activation failure (#62).
+            let mut trial_slot = TrialSlotGuard::new(Arc::clone(&entry.health), trial_claimed);
 
-            let entry = self.lifecycle.registry().get(&self.tunnel_id);
-            let health = entry.as_ref().map(|e| Arc::clone(&e.health));
+            let (active, guard) = match self.lifecycle.get_or_activate(&self.tunnel_id).await {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(trial_slot);
+                    return Err(io::Error::other(format!("tunnel activation failed: {e:?}")));
+                }
+            };
 
-            let guarded = if let Some(h) = health {
+            let health = Some(Arc::clone(&entry.health));
+            let trial_owned = trial_slot.disarm();
+
+            let mut guarded = if let Some(h) = health {
                 let (threshold, cooldown) = self.lifecycle.health_check();
                 GuardedTunnelTarget::new_with_health(active, guard, h, threshold, cooldown)
             } else {
                 GuardedTunnelTarget::new(active, guard)
             };
+            guarded.set_trial_ownership(trial_owned);
 
             let ip_mode = self.lifecycle.ip_mode();
             let target: Arc<dyn ProxyTunnelTarget> = if ip_mode == IpMode::DualStack {
@@ -1295,5 +1491,221 @@ impl ProxyUdpSocket for IpFilteredUdpSocket {
 
     fn local_port(&self) -> u16 {
         self.inner.local_port()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{LifecycleMode, TunnelConfig, WgInterfaceConfig, WgPeerConfig};
+    use crate::core::health::TunnelHealthTracker;
+    use crate::core::lifecycle::LifecycleController;
+    use crate::core::registry::{TunnelEntry, TunnelRegistry};
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    fn test_config(id: &str) -> TunnelConfig {
+        TunnelConfig {
+            id: id.to_string(),
+            interface: WgInterfaceConfig {
+                private_key: StaticSecret::from([42u8; 32]),
+                addresses: vec!["172.16.0.2/32".parse().unwrap()],
+                dns: vec!["1.1.1.1".parse().unwrap()],
+                listen_port: None,
+                mtu: 1420,
+            },
+            peers: vec![WgPeerConfig {
+                public_key: PublicKey::from([99u8; 32]),
+                endpoint: "127.0.0.1:51820".to_string(),
+                allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+                preshared_key: None,
+                persistent_keepalive: Some(25),
+            }],
+        }
+    }
+
+    fn half_open_tracker() -> Arc<TunnelHealthTracker> {
+        let tracker = Arc::new(TunnelHealthTracker::new());
+        tracker.record_failure(1, Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        tracker
+    }
+
+    #[test]
+    fn test_trial_slot_guard_releases_only_claimed_and_stops_when_disarmed() {
+        let tracker = half_open_tracker();
+        // Claim the single HalfOpen slot as a selection would.
+        assert!(tracker.is_routable());
+        assert!(!tracker.can_route());
+
+        // A guard for a selection that did not claim the slot is a no-op.
+        {
+            let _guard = TrialSlotGuard::new(Arc::clone(&tracker), false);
+        }
+        assert!(!tracker.can_route());
+
+        // A disarmed guard transfers ownership and must not release.
+        let mut guard = TrialSlotGuard::new(Arc::clone(&tracker), true);
+        assert!(guard.disarm());
+        drop(guard);
+        assert!(!tracker.can_route());
+
+        // Cancellation path: a claimed guard dropped before transfer
+        // releases the slot so the tunnel is not permanently excluded.
+        {
+            let _guard = TrialSlotGuard::new(Arc::clone(&tracker), true);
+        }
+        assert!(tracker.can_route());
+    }
+
+    #[tokio::test]
+    async fn test_by_id_enforces_health_and_claims_half_open_trial() {
+        let registry = Arc::new(TunnelRegistry::new());
+        let entry = registry
+            .register(TunnelEntry::new(
+                "t-by-id",
+                test_config("t-by-id"),
+                LifecycleMode::Lazy,
+            ))
+            .unwrap();
+        let lifecycle = LifecycleController::new(
+            Arc::clone(&registry),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+        let router = MultiTenantRouter::new(
+            Arc::clone(&lifecycle),
+            Arc::clone(&registry),
+            PoolStrategy::RoundRobin,
+            true,
+        );
+        let selector = TunnelSelector::ById("t-by-id".to_string());
+
+        // Unhealthy in cooldown: ById must be refused like a pool
+        // selection (audit run-1 #62).
+        entry.health.record_failure(1, Duration::from_secs(60));
+        let err = resolve_selector(&router, &selector, None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
+
+        // HalfOpen: ById claims the single trial slot.
+        entry.health.mark_unhealthy(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(entry.health.current_status(), HealthStatus::HalfOpen);
+        let selection = resolve_selector(&router, &selector, None)
+            .expect("HalfOpen tunnel with a free trial slot is routable");
+        assert!(selection.trial_claimed);
+        assert!(
+            !entry.health.can_route(),
+            "ById must claim the HalfOpen trial slot"
+        );
+        entry.health.release_trial_slot();
+        assert!(entry.health.can_route());
+
+        // Healthy: routable without claiming a slot.
+        entry.health.record_success();
+        let selection = resolve_selector(&router, &selector, None).unwrap();
+        assert!(!selection.trial_claimed);
+        assert!(entry.health.can_route());
+
+        // Dead: refused.
+        for _ in 0..3 {
+            entry.health.record_failure(1, Duration::from_millis(1));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = entry.health.is_routable();
+            entry.health.record_failure(1, Duration::from_millis(1));
+        }
+        assert_eq!(entry.health.current_status(), HealthStatus::Dead);
+        let err = resolve_selector(&router, &selector, None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
+
+        lifecycle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_by_id_activation_failure_releases_claimed_trial_slot() {
+        let registry = Arc::new(TunnelRegistry::new());
+        let entry = registry
+            .register(TunnelEntry::new(
+                "t-by-id-fail",
+                test_config("t-by-id-fail"),
+                LifecycleMode::Lazy,
+            ))
+            .unwrap();
+        let lifecycle = LifecycleController::new(
+            Arc::clone(&registry),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+        let router = MultiTenantRouter::new(
+            Arc::clone(&lifecycle),
+            Arc::clone(&registry),
+            PoolStrategy::RoundRobin,
+            true,
+        );
+
+        entry.health.mark_unhealthy(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(entry.health.current_status(), HealthStatus::HalfOpen);
+        entry.set_disabled(true);
+
+        let err = match router
+            .select_tunnel(&TunnelSelector::ById("t-by-id-fail".to_string()), None)
+            .await
+        {
+            Ok(_) => panic!("disabled tunnel activation must fail"),
+            Err(e) => e,
+        };
+        assert_ne!(err.kind(), std::io::ErrorKind::NotConnected);
+        assert!(
+            entry.health.can_route(),
+            "a ById claim must be released when activation fails"
+        );
+        assert_eq!(entry.health.current_status(), HealthStatus::HalfOpen);
+        lifecycle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_dedicated_router_enforces_health_and_releases_failed_claim() {
+        let registry = Arc::new(TunnelRegistry::new());
+        let entry = registry
+            .register(TunnelEntry::new(
+                "t-dedicated",
+                test_config("t-dedicated"),
+                LifecycleMode::Lazy,
+            ))
+            .unwrap();
+        let lifecycle = LifecycleController::new(
+            Arc::clone(&registry),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+        let dedicated = DedicatedTunnelRouter::new("t-dedicated", Arc::clone(&lifecycle), None);
+        let selector = TunnelSelector::DefaultPool;
+
+        // Unhealthy in cooldown: dedicated router refuses with the same
+        // no-healthy-tunnel error as the shared selectors.
+        entry.health.record_failure(1, Duration::from_secs(60));
+        let err = match dedicated.select_tunnel(&selector, None).await {
+            Ok(_) => panic!("unhealthy dedicated tunnel must be refused"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
+
+        // HalfOpen + disabled: selection claims the slot, activation
+        // fails, and the claimed slot must be released (audit run-1 #62).
+        entry.health.mark_unhealthy(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(entry.health.current_status(), HealthStatus::HalfOpen);
+        entry.set_disabled(true);
+        let err = match dedicated.select_tunnel(&selector, None).await {
+            Ok(_) => panic!("disabled tunnel activation must fail"),
+            Err(e) => e,
+        };
+        assert_ne!(err.kind(), std::io::ErrorKind::NotConnected);
+        assert!(
+            entry.health.can_route(),
+            "dedicated router must release its claimed trial slot on activation failure"
+        );
+        assert_eq!(entry.health.current_status(), HealthStatus::HalfOpen);
+        lifecycle.stop().await;
     }
 }

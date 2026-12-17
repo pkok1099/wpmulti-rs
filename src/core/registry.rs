@@ -698,6 +698,40 @@ impl TunnelEntry {
     }
 }
 
+/// Aggregate counters for `/status`, computed in one pass without
+/// building per-tunnel summaries. See [`TunnelRegistry::aggregate_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelAggregateStats {
+    /// Number of registered tunnels.
+    pub total: usize,
+    /// Tunnels currently active.
+    pub active: usize,
+    /// Tunnels currently suspended.
+    pub suspended: usize,
+    /// Tunnels currently dormant.
+    pub dormant: usize,
+    /// Administratively disabled tunnels.
+    pub disabled: usize,
+    /// Health counters.
+    pub healthy: usize,
+    /// Health counters.
+    pub untested: usize,
+    /// Health counters.
+    pub unhealthy: usize,
+    /// Health counters.
+    pub half_open: usize,
+    /// Health counters.
+    pub dead: usize,
+    /// Sum of `stats.total_conns`.
+    pub total_connections: u64,
+    /// Sum of `stats.active_conns`.
+    pub active_connections: usize,
+    /// Sum of `stats.rx_bytes`.
+    pub rx_bytes: u64,
+    /// Sum of `stats.tx_bytes`.
+    pub tx_bytes: u64,
+}
+
 /// Serializable snapshot of tunnel health and metrics.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TunnelSummary {
@@ -892,6 +926,62 @@ impl TunnelRegistry {
             inner.keys.retain(|k| k != id);
         }
         entry
+    }
+
+    /// Allocation-free aggregate counters for the `/status` endpoint.
+    ///
+    /// `/status` only needs fourteen totals; building N [`TunnelSummary`]
+    /// values for it cloned every id, endpoint and state snapshot just to
+    /// count them. This walks the entries once and allocates nothing.
+    pub fn aggregate_stats(&self) -> TunnelAggregateStats {
+        let inner = self.inner.read();
+        let mut agg = TunnelAggregateStats::default();
+        for entry in inner.entries.values() {
+            agg.total += 1;
+            let state = *entry.state.read();
+            match state {
+                TunnelState::Dormant => agg.dormant += 1,
+                TunnelState::Activating => {}
+                TunnelState::Active => agg.active += 1,
+                TunnelState::Suspended => agg.suspended += 1,
+            }
+            if entry.is_disabled() {
+                agg.disabled += 1;
+            }
+            match entry.health.current_status() {
+                HealthStatus::Healthy => agg.healthy += 1,
+                HealthStatus::Untested => agg.untested += 1,
+                HealthStatus::Unhealthy => agg.unhealthy += 1,
+                HealthStatus::HalfOpen => agg.half_open += 1,
+                HealthStatus::Dead => agg.dead += 1,
+            }
+            agg.total_connections += entry.stats.total_conns.load(Ordering::Relaxed);
+            agg.active_connections += entry.stats.active_conns.load(Ordering::Relaxed);
+            agg.rx_bytes += entry.stats.rx_bytes.load(Ordering::Relaxed);
+            agg.tx_bytes += entry.stats.tx_bytes.load(Ordering::Relaxed);
+        }
+        drop(inner);
+        agg
+    }
+
+    /// Count tunnels in `Active` or `Activating` state except `exclude_id`.
+    ///
+    /// Used by `LifecycleController::enforce_max_active_tunnels` on every
+    /// activation: the previous implementation cloned a `Vec<Arc<...>>`
+    /// of all entries just to count, under the eviction lock.
+    pub(crate) fn count_active_or_activating_excluding(&self, exclude_id: &str) -> usize {
+        let inner = self.inner.read();
+        inner
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.id != exclude_id
+                    && matches!(
+                        *entry.state.read(),
+                        TunnelState::Active | TunnelState::Activating
+                    )
+            })
+            .count()
     }
 
     /// Generate summary statistics snapshots for all tunnels.

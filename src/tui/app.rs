@@ -506,66 +506,6 @@ pub struct TuiApp {
     pub overlay: TuiOverlay,
 }
 
-/// Replace one redacted secret slot with the real value from the
-/// on-disk config when the slot still holds a redaction sentinel
-/// (`[REDACTED]`, `[KEEP]`, …). A slot holding a real value (a rotation
-/// the operator just typed) or `None` (no secret set) is untouched.
-fn restore_secret(slot: &mut Option<String>, disk: Option<&String>) {
-    if slot
-        .as_deref()
-        .is_some_and(crate::config::is_redacted_secret_placeholder)
-        && let Some(real) = disk
-    {
-        *slot = Some(real.clone());
-    }
-}
-
-/// Replace every redacted secret in `cfg` with the real value from
-/// `on_disk` — the file the daemon just rewrote on a successful POST,
-/// or the previous local copy. Mirrors the secret fields
-/// `redact_config_secrets` (Admin API) replaces with placeholders.
-fn restore_redacted_secrets(cfg: &mut MainConfig, on_disk: &MainConfig) {
-    for (listener, disk_listener) in cfg
-        .shared_listeners
-        .iter_mut()
-        .zip(on_disk.shared_listeners.iter())
-    {
-        restore_secret(
-            &mut listener.global_password,
-            disk_listener.global_password.as_ref(),
-        );
-    }
-    for (id, ovr) in &mut cfg.per_tunnel.overrides {
-        let disk_password = on_disk
-            .per_tunnel
-            .overrides
-            .get(id)
-            .and_then(|prev| prev.password.as_ref());
-        restore_secret(&mut ovr.password, disk_password);
-    }
-}
-
-/// Name the first secret field that still holds a redaction sentinel
-/// after [`restore_redacted_secrets`], if any — such a value must never
-/// be written to disk as a credential.
-fn first_unrecovered_placeholder(cfg: &MainConfig) -> Option<&'static str> {
-    if cfg.shared_listeners.iter().any(|l| {
-        l.global_password
-            .as_deref()
-            .is_some_and(crate::config::is_redacted_secret_placeholder)
-    }) {
-        return Some("shared_listener.global_password");
-    }
-    if cfg.per_tunnel.overrides.values().any(|o| {
-        o.password
-            .as_deref()
-            .is_some_and(crate::config::is_redacted_secret_placeholder)
-    }) {
-        return Some("per_tunnel.overrides password");
-    }
-    None
-}
-
 impl TuiApp {
     /// Construct a new [`TuiApp`] with the given data source and initial sort field.
     pub fn new(data_source: TuiDataSource, sort_field: TuiSortField) -> Self {
@@ -618,7 +558,9 @@ impl TuiApp {
         self
     }
 
-    /// Attach the path to `wpmulti.toml` so the Config tab can save changes back to disk.
+    /// Attach the path to the daemon's `wpmulti.toml`. The Config tab only
+    /// uses it to validate the local snapshot and report a disk-backed save;
+    /// persistence itself is owned by the daemon's locked `POST /config`.
     pub fn with_config_path(mut self, path: PathBuf) -> Self {
         self.config_path = Some(path);
         self
@@ -850,21 +792,17 @@ impl TuiApp {
         self.sync_tui_settings(cfg);
     }
 
-    /// Validate, apply runtime settings to the daemon, persist
-    /// `config_snapshot` to `config_path`, reload `.conf` tunnels, and
-    /// return a structured [`ConfigSaveReport`].
+    /// Validate, apply runtime settings to the daemon, reload `.conf`
+    /// tunnels, and return a structured [`ConfigSaveReport`].
     ///
-    /// The daemon is applied to FIRST, before any disk write (audit
-    /// run-1, `tui-save-write:redacted-placeholder-persisted-on-failed-post-config`):
-    /// the snapshot came from `GET /config`, so every set secret in it
-    /// is the literal `[REDACTED]` placeholder. Writing it to disk
-    /// before the POST left the publicly-known placeholder as the
-    /// persisted credential whenever the POST failed; the server restores
-    /// the real secrets and rewrites the file only on success, so on a
-    /// failed POST the disk is now untouched. The local write below
-    /// likewise never stores a placeholder: redacted secrets are
-    /// restored from the on-disk file first, and the write is refused
-    /// when no real value can be recovered.
+    /// The daemon's locked `POST /config` handler is the only writer of
+    /// `wpmulti.toml`: it validates, persists, and applies the update as
+    /// one serialized step (restoring redacted secrets from the live
+    /// config before writing). The TUI must not write the file itself
+    /// afterwards (audit run-1 #72): its snapshot can be older than a
+    /// concurrent Admin API write, and a second standalone write would roll
+    /// the file back, resurrecting a revoked password or re-enabled tunnel
+    /// after restart.
     pub async fn save_config_and_reload_with_report(&mut self) -> Result<ConfigSaveReport, String> {
         let Some(cfg) = self.config_snapshot.clone() else {
             return Err("Config snapshot not loaded".to_string());
@@ -876,40 +814,7 @@ impl TuiApp {
 
         self.data_source.apply_config(&cfg).await?;
 
-        let saved_to_disk = if let Some(path) = &self.config_path {
-            let existing_text = tokio::fs::read_to_string(path).await.ok();
-            // The daemon just persisted the secret-restored config (or
-            // the previous local copy still holds the real secrets):
-            // recover them so the local write never stores a
-            // `[REDACTED]` placeholder as a credential.
-            let mut persist_cfg = cfg.clone();
-            if let Some(text) = &existing_text
-                && let Ok(on_disk) = MainConfig::from_toml_str(text)
-            {
-                restore_redacted_secrets(&mut persist_cfg, &on_disk);
-            }
-            if let Some(field) = first_unrecovered_placeholder(&persist_cfg) {
-                return Err(format!(
-                    "Refusing to write '{}': secret '{field}' is redacted and no real value could be recovered from the on-disk config; the daemon already applied the change, but the local file was left untouched",
-                    path.display()
-                ));
-            }
-            let fresh = toml::to_string_pretty(&persist_cfg)
-                .map_err(|e| format!("Failed to serialize TOML: {e}"))?;
-            // Preserve the user's comments in the existing file where
-            // possible; fall back to the plain dump if the file cannot
-            // be merged safely.
-            let serialized = existing_text
-                .as_deref()
-                .and_then(|text| crate::config::merge_config_preserving_comments(text, &fresh))
-                .unwrap_or(fresh);
-            crate::core::write_config_atomically(path, &serialized)
-                .await
-                .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
-            true
-        } else {
-            false
-        };
+        let saved_to_disk = self.config_path.is_some();
 
         self.sync_tui_settings(&cfg);
         let reload_report = self.data_source.reload().await?;

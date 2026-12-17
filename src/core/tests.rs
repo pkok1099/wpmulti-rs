@@ -188,8 +188,11 @@ async fn test_eager_tunnel_activation() {
     assert_eq!(manager.tunnel_count(), 2);
     assert_eq!(manager.active_tunnel_count(), 0);
 
-    // Start manager
+    // Start manager, then wait for the background warm-up task
+    // (listeners bind before warm-up runs; the pool assertions below
+    // need the warm-up to have finished).
     manager.start().await.unwrap();
+    manager.wait_for_warm_up().await;
 
     // Verify eager tunnel was automatically booted — and the
     // warm-up complement tops the pool up to 8 tunnels, so with
@@ -230,6 +233,9 @@ async fn test_boot_warm_up_complement_tops_up_to_eight_tunnels() {
     let manager = TunnelManager::new(config, tunnels).unwrap();
     assert_eq!(manager.tunnel_count(), 11);
     manager.start().await.unwrap();
+    // Warm-up now runs in the background after listeners bind; await it
+    // before asserting the warm pool.
+    manager.wait_for_warm_up().await;
 
     // One eager + seven lowest-id lazy tunnels = 8 warm tunnels.
     assert_eq!(manager.active_tunnel_count(), 8);
@@ -251,6 +257,47 @@ async fn test_boot_warm_up_complement_tops_up_to_eight_tunnels() {
         );
     }
 
+    manager.stop().await.unwrap();
+    assert_eq!(manager.active_tunnel_count(), 0);
+}
+
+#[tokio::test]
+async fn test_start_returns_before_background_warm_up_and_stop_cancels_it() {
+    let mut config = MainConfig::default();
+    config.per_tunnel.enabled = false;
+    config.shared_listeners.clear();
+    // A dead endpoint with a long probe timeout: if start() awaited the
+    // background probe pass it would take at least this long.
+    config.health_check.probe_timeout = Duration::from_secs(2);
+
+    let manager =
+        TunnelManager::new(config, vec![make_test_tunnel_config("wgcf-lazy-bg-01")]).unwrap();
+    let started = tokio::time::Instant::now();
+    manager.start().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "start() must return after listeners bind, not wait for background warm-up/probes (took {:?})",
+        started.elapsed()
+    );
+    // stop() must cancel the in-flight background warm-up and leave no
+    // active tunnel behind (the warm-up child may have started booting).
+    manager.stop().await.unwrap();
+    assert_eq!(manager.active_tunnel_count(), 0);
+}
+
+#[tokio::test]
+async fn test_two_concurrent_wait_for_warm_up_callers_both_complete() {
+    let mut config = MainConfig::default();
+    config.per_tunnel.enabled = false;
+    config.shared_listeners.clear();
+    config.health_check.probe_timeout = Duration::from_millis(100);
+    let manager =
+        TunnelManager::new(config, vec![make_test_tunnel_config("wgcf-lazy-wait-01")]).unwrap();
+    manager.start().await.unwrap();
+    let (a, b) = tokio::join!(manager.wait_for_warm_up(), manager.wait_for_warm_up());
+    let _ = (a, b);
+    // Both waiters observed completion, and the handle was not consumed so
+    // stop can still cancel/clean up.
     manager.stop().await.unwrap();
     assert_eq!(manager.active_tunnel_count(), 0);
 }
@@ -616,6 +663,53 @@ async fn test_dedicated_and_shared_listeners() {
     assert!(stream_res.is_ok(), "must connect to dedicated listener");
 
     // Clean shutdown
+    supervisor.stop().await;
+}
+
+// Regression: an idle accept loop must not hold a daemon-wide
+// connection permit, or 2000 default dedicated listeners park half of
+// the 4096-connection budget before any client connects.
+#[tokio::test]
+async fn test_idle_listener_does_not_hold_global_permit() {
+    let registry = Arc::new(TunnelRegistry::new());
+    registry
+        .register(TunnelEntry::new(
+            "wgcf-listen-permit",
+            make_test_tunnel_config("wgcf-listen-permit"),
+            LifecycleMode::Lazy,
+        ))
+        .unwrap();
+    let lifecycle = LifecycleController::new(
+        Arc::clone(&registry),
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+    );
+    let supervisor = ListenerSupervisor::new();
+    let before = supervisor.available_global_permits();
+    let temp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = temp_listener.local_addr().unwrap().port();
+    drop(temp_listener);
+    supervisor
+        .start_dedicated_listeners(
+            &PerTunnelSettings {
+                enabled: true,
+                base_socks5_port: Some(port),
+                base_http_port: None,
+                overrides: std::collections::HashMap::new(),
+            },
+            None,
+            "127.0.0.1".parse().unwrap(),
+            &registry,
+            &lifecycle,
+        )
+        .await
+        .expect("dedicated listener should start");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        supervisor.available_global_permits(),
+        before,
+        "idle listener loop parked a global connection permit"
+    );
     supervisor.stop().await;
 }
 
@@ -1071,6 +1165,83 @@ async fn test_apply_runtime_config_recovers_listeners_after_failed_rebind() {
         .await
         .is_ok(),
         "the recovered listener must accept connections"
+    );
+
+    manager.stop().await.expect("stop manager");
+}
+
+#[tokio::test]
+async fn test_start_serializes_with_in_flight_config_apply() {
+    // Audit run-1 #68/#69: `cmd_run` starts the Admin API before
+    // `manager.start()`, so a `POST /config` can land before or while the
+    // boot listener bind runs. Boot must not bind a stale snapshot while a
+    // config apply is in flight; an apply alive at start time must either
+    // finish before the snapshot/start_all (so the new credentials and pool
+    // policy are bound) or run after start_all and reconcile normally.
+    let temp_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let port_old = temp_listener.local_addr().expect("local addr").port();
+    drop(temp_listener);
+    let temp_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let port_new = temp_listener.local_addr().expect("local addr").port();
+    drop(temp_listener);
+    assert_ne!(port_old, port_new);
+
+    let mut config = MainConfig::default();
+    config.per_tunnel.enabled = false;
+    config.shared_listeners = vec![SharedListenerSettings {
+        name: "s5".to_string(),
+        listener_type: ListenerType::Socks5,
+        bind: SocketAddr::new("127.0.0.1".parse().expect("loopback"), port_old),
+        auth_mode: AuthMode::None,
+        global_password: None,
+        default_strategy: PoolStrategy::RoundRobin,
+        allow_anonymous: true,
+        pool: TunnelPoolSelection::All,
+        ip_mode: None,
+    }];
+    let manager =
+        Arc::new(TunnelManager::new(config, vec![make_test_tunnel_config("wgcf-race")]).unwrap());
+
+    // Hold the config-apply lock as an in-flight POST /config would, start
+    // the manager in the background, then apply the new listener config
+    // while holding it (the locking contract of update_runtime_config).
+    let apply_guard = manager.lock_config_apply().await;
+    let start_manager = Arc::clone(&manager);
+    let start_task = tokio::spawn(async move { start_manager.start().await });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !manager.listeners().is_started(),
+        "boot bound listeners from the old snapshot while a config apply held the lock"
+    );
+    assert!(
+        manager.listeners().list_listeners().is_empty(),
+        "boot must not bind any listener before the in-flight apply finishes"
+    );
+
+    let mut new_cfg = manager.config_snapshot();
+    new_cfg.shared_listeners[0].bind =
+        SocketAddr::new("127.0.0.1".parse().expect("loopback"), port_new);
+    manager
+        .update_runtime_config(new_cfg)
+        .expect("apply new listener config under the held lock");
+    drop(apply_guard);
+
+    start_task
+        .await
+        .expect("join start task")
+        .expect("start manager");
+    assert!(manager.listeners().is_started());
+    let listeners = manager.listeners().list_listeners();
+    assert!(
+        listeners
+            .iter()
+            .any(|l| l.is_shared && l.address.port() == port_new),
+        "boot must bind the config that was applied before it started"
+    );
+    assert!(
+        !listeners.iter().any(|l| l.address.port() == port_old),
+        "the pre-apply listener port must never be bound"
     );
 
     manager.stop().await.expect("stop manager");
@@ -3537,41 +3708,13 @@ impl Drop for RestoreDirPerms {
 }
 
 #[cfg(unix)]
-#[test]
-fn test_in_place_fallback_shrinks_tightens_perms_and_reports_errors() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp = tempfile::TempDir::new().unwrap();
-    let cfg_path = temp.path().join("wpmulti.toml");
-    std::fs::write(&cfg_path, "initial_longer_value = true\n").unwrap();
-    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-    crate::core::try_in_place_fallback_blocking(&cfg_path, "ok = 1\n").unwrap();
-    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "ok = 1\n");
-    let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o640, "world permission bits must be stripped");
-
-    let link_path = temp.path().join("link.toml");
-    std::os::unix::fs::symlink(&cfg_path, &link_path).unwrap();
-    let sym_err =
-        crate::core::try_in_place_fallback_blocking(&link_path, "pwned = true\n").unwrap_err();
-    assert_eq!(sym_err.kind(), std::io::ErrorKind::InvalidInput);
-    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "ok = 1\n");
-
-    let missing_err =
-        crate::core::try_in_place_fallback_blocking(&temp.path().join("missing.toml"), "x = 1\n")
-            .unwrap_err();
-    assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
-}
-
-#[cfg(unix)]
 #[tokio::test]
 async fn test_write_config_atomically_uses_rename_when_parent_is_writable() {
     use std::os::unix::fs::MetadataExt;
 
-    // The packaged unit now grants the config *directory* (not just the
-    // file), so the atomic writer must take the create-temp + rename path
-    // rather than the truncate-in-place fallback (audit run-2,
+    // The packaged unit grants the config *directory* (not just the file),
+    // so the atomic writer must take the create-temp + rename path; there is
+    // no in-place fallback left (audit run-1 #67, audit run-2
     // `packaging.debian.postinst.non-atomic-config-save-is-only-save-path`).
     let temp = tempfile::TempDir::new().unwrap();
     let cfg_path = temp.path().join("wpmulti.toml");
@@ -3609,21 +3752,19 @@ async fn test_write_config_atomically_uses_rename_when_parent_is_writable() {
 }
 
 #[tokio::test]
-async fn test_write_config_atomically_fallback_when_parent_dir_read_only() {
+async fn test_write_config_atomically_fails_closed_when_parent_dir_read_only() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::TempDir::new().unwrap();
     let cfg_dir = temp.path().join("etc_wpmulti");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     let cfg_path = cfg_dir.join("wpmulti.toml");
+    let initial = "initial_longer_value = true\n";
 
-    crate::core::write_config_atomically(&cfg_path, "initial_longer_value = true\n")
+    crate::core::write_config_atomically(&cfg_path, initial)
         .await
         .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&cfg_path).unwrap(),
-        "initial_longer_value = true\n"
-    );
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), initial);
 
     let link_path = cfg_dir.join("link.toml");
     std::os::unix::fs::symlink(&cfg_path, &link_path).unwrap();
@@ -3645,25 +3786,22 @@ async fn test_write_config_atomically_fallback_when_parent_dir_read_only() {
         return;
     }
 
-    // Parent dir is read-only (0o555) so atomic temp+rename is blocked,
-    // regular writable target falls back in-place (including shrinking),
-    // and symlink target surfaces real InvalidInput without masking.
-    crate::core::write_config_atomically(&cfg_path, "updated = true\n")
+    // Parent dir is read-only (0o555) so the sibling temp file cannot be
+    // created. The save must fail closed instead of rewriting the target
+    // in place: an interrupted in-place write can leave a parseable
+    // truncated TOML that omits credentials/listener settings (audit run-1,
+    // #67). The previous file must stay byte-for-byte intact.
+    let err = crate::core::write_config_atomically(&cfg_path, "updated = true\n")
         .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&cfg_path).unwrap(),
-        "updated = true\n"
-    );
+        .expect_err("save with an unwritable config directory must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), initial);
 
-    let err = crate::core::write_config_atomically(&link_path, "pwned = true\n")
+    let link_err = crate::core::write_config_atomically(&link_path, "pwned = true\n")
         .await
-        .unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    assert_eq!(
-        std::fs::read_to_string(&cfg_path).unwrap(),
-        "updated = true\n"
-    );
+        .expect_err("save through a symlink path in an unwritable directory must fail");
+    assert_eq!(link_err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), initial);
 }
 
 /// Send a SOCKS5 CONNECT for an unresolvable domain through `addr` and
@@ -3731,7 +3869,14 @@ async fn test_shared_listener_health_override_and_dynamic_lifecycle_tracking() {
         ip_mode: None,
     };
     let info1 = supervisor
-        .start_shared_listener_with_health(&s1, &registry, &lifecycle, 1, Duration::from_secs(60))
+        .start_shared_listener_with_health(
+            &s1,
+            &crate::config::PerTunnelSettings::default(),
+            &registry,
+            &lifecycle,
+            1,
+            Duration::from_secs(60),
+        )
         .await
         .unwrap();
 
@@ -3743,7 +3888,12 @@ async fn test_shared_listener_health_override_and_dynamic_lifecycle_tracking() {
     entry.health.reset();
     lifecycle.set_health_check(2, Duration::from_secs(45));
     let info2 = supervisor
-        .start_shared_listener(&s1, &registry, &lifecycle)
+        .start_shared_listener(
+            &s1,
+            &crate::config::PerTunnelSettings::default(),
+            &registry,
+            &lifecycle,
+        )
         .await
         .unwrap();
 
@@ -4790,7 +4940,7 @@ async fn p2c_halfopen_setup(
 async fn test_p2c_loser_from_random_draw_releases_halfopen_slot() {
     let (registry, router, lifecycle) = p2c_halfopen_setup(true, false).await;
     let picked = router
-        .select_p2c(Some(&["t2".to_string()]))
+        .select_p2c(Some(&["t1".to_string(), "t2".to_string()]))
         .expect("selection must succeed with two HalfOpen tunnels");
     assert_eq!(picked, "t1", "fresh warm-list tunnel must win");
     let t1 = registry.get("t1").unwrap();
@@ -4964,7 +5114,12 @@ async fn test_per_source_ip_fairness_greedy_ip_cannot_starve_other_ip() {
         ip_mode: None,
     };
     let info = supervisor
-        .start_shared_listener(&settings, &registry, &lifecycle)
+        .start_shared_listener(
+            &settings,
+            &crate::config::PerTunnelSettings::default(),
+            &registry,
+            &lifecycle,
+        )
         .await
         .expect("shared test listener should start");
     let port = info.address.port();

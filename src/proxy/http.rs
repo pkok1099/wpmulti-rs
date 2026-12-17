@@ -12,7 +12,6 @@ use std::time::Duration;
 use base64::Engine;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::proxy::replay::{BlackholeEjectionReason, replay_metrics};
 use crate::proxy::router::{
     DynStream, RouterConnectError, SHARED_FAILED_AUTH_LIMITER, TargetAddr, TunnelRouter,
     TunnelSelector, connect_via_router_for_peer, is_forbidden_destination_ip,
@@ -33,6 +32,10 @@ const FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// generous enough for large legitimate downloads/uploads, but a
 /// never-ending stream can no longer hold a listener permit forever.
 const MAX_FORWARD_BODY_BYTES: u64 = 1 << 30;
+/// Absolute wall-clock cap for one forward-proxy session. Per-step idle
+/// timeouts do not bound a peer that trickles one byte just before each
+/// deadline; this caps how long the session can hold listener permits.
+const MAX_FORWARD_SESSION_DURATION: Duration = Duration::from_secs(3600);
 
 /// Wrap one forward-path write in the idle bound: a peer that stops
 /// reading makes `write_all` stall, and the read-side idle bounds do not
@@ -372,7 +375,8 @@ pub async fn read_http_request_headers<R: AsyncRead + Unpin>(
 ///
 /// Handles `CONNECT` tunneling (RFC 9110 Section 9.3.6), Basic Authentication challenges (RFC 7617),
 /// and forward proxy requests for absolute URIs.
-pub async fn handle_http<S>(stream: S, router: Arc<dyn TunnelRouter>) -> io::Result<()>
+#[cfg(test)]
+pub(crate) async fn handle_http<S>(stream: S, router: Arc<dyn TunnelRouter>) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -380,7 +384,8 @@ where
 }
 
 /// Verify presented HTTP proxy credentials, with per-source-IP
-/// failed-attempt accounting (audit run-3 #1).
+/// and per-credential-scope failed-attempt accounting (audit run-3 #1,
+/// run-1 #40) plus atomic attempt reservation (audit run-1 #45).
 ///
 /// Returns `Ok(None)` after writing the rejection when the attempt
 /// must not proceed: `407` for a wrong or missing credential, `429`
@@ -393,11 +398,16 @@ async fn authenticate_http_client<S: AsyncRead + AsyncWrite + Unpin>(
     cred_refs: Option<(&str, &str)>,
     peer_ip: Option<IpAddr>,
 ) -> io::Result<Option<TunnelSelector>> {
-    let presented = cred_refs.is_some();
-    if let Some(ip) = peer_ip
-        && presented
-        && SHARED_FAILED_AUTH_LIMITER.is_blocked(ip)
-    {
+    // Reserve before comparing the credential: checking first and recording
+    // later let concurrent connections all pass the check. The scope is the
+    // server-derived credential identity so rotating source IPs consume one
+    // shared per-secret budget.
+    let scope = cred_refs.map(|(username, _)| router.failed_auth_scope(username));
+    let reservation = match (peer_ip, scope.as_deref()) {
+        (Some(ip), Some(scope)) => Some(SHARED_FAILED_AUTH_LIMITER.reserve_attempt(ip, scope)),
+        _ => None,
+    };
+    if matches!(reservation, Some(None)) {
         let resp = "HTTP/1.1 429 Too Many Requests\r\n\
                     Content-Length: 0\r\n\
                     Connection: close\r\n\r\n";
@@ -406,10 +416,8 @@ async fn authenticate_http_client<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(None);
     }
     let Ok(selector) = router.authenticate(cred_refs) else {
-        if let Some(ip) = peer_ip
-            && presented
-        {
-            SHARED_FAILED_AUTH_LIMITER.note_failure(ip);
+        if let Some(guard) = reservation.flatten() {
+            guard.fail();
         }
         let resp = "HTTP/1.1 407 Proxy Authentication Required\r\n\
                     Proxy-Authenticate: Basic realm=\"wpmulti\"\r\n\
@@ -419,11 +427,15 @@ async fn authenticate_http_client<S: AsyncRead + AsyncWrite + Unpin>(
         stream.flush().await?;
         return Ok(None);
     };
-    if let Some(ip) = peer_ip
-        && presented
-        && !router.defers_credential_check(&selector)
-    {
-        SHARED_FAILED_AUTH_LIMITER.note_success(ip);
+    if let Some(guard) = reservation.flatten() {
+        // A provisional acceptance (per-tunnel mode, selector resolved
+        // later) must not clear the source's record; selection time will
+        // reserve and record the authoritative check.
+        if router.defers_credential_check(&selector) {
+            guard.release();
+        } else {
+            guard.succeed();
+        }
     }
     Ok(Some(selector))
 }
@@ -587,19 +599,25 @@ async fn handle_http_connect<S: AsyncRead + AsyncWrite + Unpin>(
     // ends with no response bytes, it is a failed session even
     // though the copy returns `Ok` — log it before returning, or
     // the client's "empty reply" leaves no trace.
-    let retry = crate::proxy::ZeroResponseRetry::new(
-        &router,
-        selector,
-        &target,
-        client.credentials,
-        "HTTP",
-        leftover,
-    );
+    // See the SOCKS5 handler: a `ById` selector has no second tunnel
+    // to re-dial, so the retry/silence replay context would only cost
+    // the 64 KiB prefix capture (and a lock + copy per upload chunk).
+    let retry = (!matches!(selector, TunnelSelector::ById(_))).then(|| {
+        crate::proxy::ZeroResponseRetry::new(
+            &router,
+            selector,
+            &target,
+            client.credentials,
+            "HTTP",
+            leftover,
+        )
+        .with_peer_ip(client.peer_ip)
+    });
     let outcome = crate::proxy::copy_bidirectional_with_zero_response_retry(
         &mut stream,
         tunnel_stream,
         crate::proxy::CONNECT_IDLE_TIMEOUT,
-        Some(retry),
+        retry,
         &mut tunnel_id,
     )
     .await;
@@ -610,20 +628,10 @@ async fn handle_http_connect<S: AsyncRead + AsyncWrite + Unpin>(
         tunnel_id.as_deref(),
         &outcome,
     );
-    // A blackhole session (request sent, zero response bytes) is a
-    // failure of the serving tunnel, not of the target: charge it
-    // to the tunnel so the breaker, the EWMA score, and the warm
-    // list all learn from it. The retry already recorded the first
-    // tunnel when it rescued the session, and `tunnel_id` now names
-    // the tunnel that ultimately served it, so each blackhole is
-    // recorded exactly once.
-    if let Ok((client_bytes, 0)) = &outcome.result
-        && *client_bytes > 0
-        && let Some(id) = tunnel_id.as_deref()
-    {
-        router.record_tunnel_blackhole(id);
-        replay_metrics().inc_blackhole_ejection(BlackholeEjectionReason::SessionEnd);
-    }
+    // Zero response bytes from a client-chosen target are destination-
+    // controlled: do not charge the tunnel's shared health here (a client
+    // could otherwise poison any tunnel by naming a silent target). Tunnel
+    // health is learned from active probes and guarded replay paths.
     outcome.result?;
 
     Ok(())
@@ -781,23 +789,38 @@ async fn read_crlf_line<R: tokio::io::AsyncBufRead + Unpin>(
 ) -> io::Result<Vec<u8>> {
     let mut line = Vec::new();
     loop {
-        let n = reader.read_until(b'\n', &mut line).await?;
-        if n == 0 {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "unexpected EOF in chunked body",
             ));
         }
-        if line.len() > max_len {
+        let (chunk_len, done) = available
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or((available.len(), false), |index| (index + 1, true));
+        // Enforce the line cap as bytes are consumed, before extending the
+        // buffer: a sender that never emits a newline cannot grow it
+        // without bound.
+        if line.len().saturating_add(chunk_len) > max_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "chunked header or trailer line too long",
             ));
         }
-        if line.ends_with(b"\r\n") {
-            return Ok(line);
-        }
-        if line.ends_with(b"\n") {
+        let Some(slice) = available.get(..chunk_len) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunked line slice out of range",
+            ));
+        };
+        line.extend_from_slice(slice);
+        reader.consume(chunk_len);
+        if done {
+            if line.ends_with(b"\r\n") {
+                return Ok(line);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "bare LF in chunked body",
@@ -842,11 +865,28 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let chunk_size = u64::from_str_radix(size_hex, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
 
+        // Count framing (size line incl. extensions) against the same
+        // aggregate limit as the payload so endless tiny chunks or huge
+        // extensions cannot bypass it.
+        total = total.saturating_add(size_line.len() as u64);
+        if total > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "forward chunked body size limit exceeded",
+            ));
+        }
         write_all_idle(writer, &size_line, FORWARD_IDLE_TIMEOUT).await?;
 
         if chunk_size == 0 {
             loop {
                 let trailer = read_crlf_line_timeout(&mut buf_reader, 8192).await?;
+                total = total.saturating_add(trailer.len() as u64);
+                if total > limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "forward chunked body size limit exceeded",
+                    ));
+                }
                 write_all_idle(writer, &trailer, FORWARD_IDLE_TIMEOUT).await?;
                 if trailer == b"\r\n" {
                     break;
@@ -892,6 +932,13 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "missing CRLF after chunk payload",
+            ));
+        }
+        total = total.saturating_add(2);
+        if total > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "forward chunked body size limit exceeded",
             ));
         }
         write_all_idle(writer, &crlf, FORWARD_IDLE_TIMEOUT).await?;
@@ -1448,6 +1495,10 @@ fn classify_forward_join(
 }
 
 /// Executes RFC 9110 Forward Proxy request forwarding for absolute URIs.
+#[allow(
+    clippy::too_many_lines,
+    reason = "HTTP forward handler keeps request/response join, deadline, error classification and logging together"
+)]
 async fn handle_http_forward<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     router: Arc<dyn TunnelRouter>,
@@ -1555,10 +1606,19 @@ async fn handle_http_forward<S: AsyncRead + AsyncWrite + Unpin>(
     // A success here means a response head was read and the request head
     // was written, so at least one byte flowed each way; exact counts are
     // not tracked on the forward path, so the session-end log gets that
-    // lower bound. A stalled read or write surfaces as an ordinary
-    // `TimedOut` error from the copies instead of a wall-clock cap that
-    // would truncate a slow but active transfer.
-    let (session_result, kind) = classify_forward_join(tokio::try_join!(req_fut, resp_fut));
+    // lower bound. Per-step idle timeouts plus this absolute session cap
+    // stop a trickling peer from holding listener permits forever.
+    let joined = tokio::time::timeout(MAX_FORWARD_SESSION_DURATION, async {
+        tokio::try_join!(req_fut, resp_fut)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "forward session duration limit exceeded",
+        ))
+    });
+    let (session_result, kind) = classify_forward_join(joined);
     log_forward_session_end(
         selector,
         &target,

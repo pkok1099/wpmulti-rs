@@ -3,7 +3,7 @@
 //! Implements RFC 1928 greeting handshake, RFC 1929 username/password authentication,
 //! TCP stream tunneling via `CMD_CONNECT`, and UDP datagram relaying via `CMD_UDP_ASSOCIATE`.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
@@ -11,7 +11,6 @@ use std::sync::Arc;
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::proxy::replay::{BlackholeEjectionReason, replay_metrics};
 use crate::proxy::router::{
     ConnectTrace, DynStream, ProxyTunnelTarget, ProxyUdpSocket, RouterConnectError,
     SHARED_FAILED_AUTH_LIMITER, TargetAddr, TunnelRouter, TunnelSelector, bound_candidate_addrs,
@@ -227,7 +226,8 @@ pub fn build_socks5_udp_packet(target: &TargetAddr, payload: &[u8]) -> Vec<u8> {
 ///
 /// Accepts an incoming client stream, executes the greeting and authentication handshake,
 /// processes commands (`CONNECT` or `UDP ASSOCIATE`), and routes traffic to the virtual tunnel.
-pub async fn handle_socks5<S>(stream: S, router: Arc<dyn TunnelRouter>) -> io::Result<()>
+#[cfg(test)]
+pub(crate) async fn handle_socks5<S>(stream: S, router: Arc<dyn TunnelRouter>) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -336,11 +336,20 @@ async fn negotiate_socks5_auth<S: AsyncRead + AsyncWrite + Unpin>(
 
     let (username, password) = read_rfc1929_credentials(stream).await?;
 
+    // Reserve an attempt slot atomically before verifying the credential:
+    // `is_blocked` followed by verification was a check-then-act race in
+    // which concurrent connections could all pass the check before any
+    // failure was recorded (audit run-1 #45). The scope is the
+    // server-derived credential/tunnel identity, so rotating source IPs
+    // also consume one shared budget per secret (audit run-1 #40).
+    let scope = router.failed_auth_scope(&username);
+    let reservation = peer_ip.map(|ip| SHARED_FAILED_AUTH_LIMITER.reserve_attempt(ip, &scope));
+
     // A rate-limited source gets the same 0x01 rejection as a wrong
     // password, without its credential being verified at all (audit
     // run-3 #1): the reply must not reveal whether the IP is blocked
     // or the guess was merely wrong.
-    if peer_ip.is_some_and(|ip| SHARED_FAILED_AUTH_LIMITER.is_blocked(ip)) {
+    if matches!(reservation, Some(None)) {
         stream.write_all(&[RFC1929_VERSION, 0x01]).await?;
         stream.flush().await?;
         return Err(io::Error::new(
@@ -351,14 +360,19 @@ async fn negotiate_socks5_auth<S: AsyncRead + AsyncWrite + Unpin>(
 
     match router.authenticate(Some((&username, &password))) {
         Ok(sel) => {
-            // A provisional acceptance must not clear the source IP's
-            // record: the authoritative per-tunnel check, which can still
-            // reject these credentials, runs at selection time (audit
-            // run-2, `proxy.auth.per-tunnel-selection-check-unrate-limited`).
-            if let Some(ip) = peer_ip
-                && !router.defers_credential_check(&sel)
-            {
-                SHARED_FAILED_AUTH_LIMITER.note_success(ip);
+            if let Some(guard) = reservation.flatten() {
+                // A provisional acceptance must not clear the source IP's
+                // record: the authoritative per-tunnel check, which can
+                // still reject these credentials, runs at selection time
+                // (audit run-2,
+                // `proxy.auth.per-tunnel-selection-check-unrate-limited`).
+                // Release the slot without recording an outcome; the
+                // integrator reserves the resolved tunnel's scope there.
+                if router.defers_credential_check(&sel) {
+                    guard.release();
+                } else {
+                    guard.succeed();
+                }
             }
             stream.write_all(&[RFC1929_VERSION, 0x00]).await?;
             stream.flush().await?;
@@ -368,8 +382,8 @@ async fn negotiate_socks5_auth<S: AsyncRead + AsyncWrite + Unpin>(
             Ok((sel, Some((username, password))))
         }
         Err(err) => {
-            if let Some(ip) = peer_ip {
-                SHARED_FAILED_AUTH_LIMITER.note_failure(ip);
+            if let Some(guard) = reservation.flatten() {
+                guard.fail();
             }
             tracing::debug!("SOCKS5 RFC 1929 authentication rejected: {:?}", err);
             stream.write_all(&[RFC1929_VERSION, 0x01]).await?;
@@ -633,19 +647,28 @@ async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin>(
     // ends with no response bytes, it is a failed session even
     // though the copy returns `Ok` — log it before returning, or
     // the client's "empty reply" leaves no trace.
-    let retry = crate::proxy::ZeroResponseRetry::new(
-        &router,
-        selector,
-        &target,
-        credentials,
-        "SOCKS5",
-        Vec::new(),
-    );
+    // A `ById` selector names exactly one tunnel, so there is no
+    // different tunnel for either the zero-response retry or the
+    // silence replay to re-dial: both would fail to select and the
+    // retry prefix (up to 64 KiB + a lock/copy per upload chunk) would
+    // be pure overhead. Skip the retry context in that case, which
+    // also disables the per-chunk prefix capture.
+    let retry = (!matches!(selector, TunnelSelector::ById(_))).then(|| {
+        crate::proxy::ZeroResponseRetry::new(
+            &router,
+            selector,
+            &target,
+            credentials,
+            "SOCKS5",
+            Vec::new(),
+        )
+        .with_peer_ip(peer_ip)
+    });
     let outcome = crate::proxy::copy_bidirectional_with_zero_response_retry(
         &mut stream,
         tunnel_stream,
         crate::proxy::CONNECT_IDLE_TIMEOUT,
-        Some(retry),
+        retry,
         &mut tunnel_id,
     )
     .await;
@@ -656,23 +679,130 @@ async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin>(
         tunnel_id.as_deref(),
         &outcome,
     );
-    // A blackhole session (request sent, zero response bytes) is a
-    // failure of the serving tunnel, not of the target: charge it
-    // to the tunnel so the breaker, the EWMA score, and the warm
-    // list all learn from it. The retry already recorded the first
-    // tunnel when it rescued the session, and `tunnel_id` now names
-    // the tunnel that ultimately served it, so each blackhole is
-    // recorded exactly once.
-    if let Ok((client_bytes, 0)) = &outcome.result
-        && *client_bytes > 0
-        && let Some(id) = tunnel_id.as_deref()
-    {
-        router.record_tunnel_blackhole(id);
-        replay_metrics().inc_blackhole_ejection(BlackholeEjectionReason::SessionEnd);
-    }
+    // Zero response bytes from a client-chosen target are destination-
+    // controlled: do not charge the tunnel's shared health here (a client
+    // could otherwise poison any tunnel by naming a silent target). Tunnel
+    // health is learned from active probes and guarded replay paths.
     outcome.result?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod udp_idle_tests {
+    use super::*;
+    use crate::proxy::router::DirectTunnelTarget;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    /// Virtual tunnel-side UDP socket that accepts sends and never delivers a
+    /// reply, so only client-side traffic can affect the idle deadline.
+    struct NeverReplyUdp;
+
+    impl ProxyUdpSocket for NeverReplyUdp {
+        fn send_to<'a>(
+            &'a self,
+            buf: &'a [u8],
+            _target: SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+            Box::pin(async move { Ok(buf.len()) })
+        }
+
+        fn recv_from<'a>(
+            &'a self,
+            _buf: &'a mut [u8],
+        ) -> Pin<Box<dyn Future<Output = io::Result<(usize, SocketAddr)>> + Send + 'a>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn local_port(&self) -> u16 {
+            0
+        }
+    }
+
+    fn valid_client_udp_packet() -> Vec<u8> {
+        // RSV(2) FRAG(0) ATYP(IPv4) 93.184.216.34:8080 payload "hi"
+        vec![
+            0x00, 0x00, 0x00, 0x01, 93, 184, 216, 34, 0x1F, 0x90, b'h', b'i',
+        ]
+    }
+
+    async fn start_relay(
+        idle_timeout: Duration,
+        initial_client: Option<SocketAddr>,
+    ) -> (
+        tokio::task::JoinHandle<io::Result<()>>,
+        SocketAddr,
+        tokio::io::DuplexStream,
+    ) {
+        let (client_ctrl, mut server_ctrl) = tokio::io::duplex(64);
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            run_udp_relay_loop_with_timeout(
+                &mut server_ctrl,
+                relay,
+                Box::new(NeverReplyUdp),
+                Arc::new(DirectTunnelTarget),
+                Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                initial_client,
+                idle_timeout,
+            )
+            .await
+        });
+        (task, relay_addr, client_ctrl)
+    }
+
+    #[tokio::test]
+    async fn rejected_datagrams_do_not_refresh_udp_idle_deadline() {
+        // Audit run-1 #66: the association is pinned to a client address; a
+        // different source (e.g. a remote endpoint that learned the relay
+        // port) hammers it with datagrams. They are rejected, so the idle
+        // deadline must still fire.
+        let pinned: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (task, relay_addr, _client_ctrl) =
+            start_relay(Duration::from_millis(250), Some(pinned)).await;
+        let attacker = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = tokio::spawn(async move {
+            let packet = valid_client_udp_packet();
+            for _ in 0..12 {
+                let _ = attacker.send_to(&packet, relay_addr).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let joined = tokio::time::timeout(Duration::from_millis(600), task)
+            .await
+            .expect("rejected traffic must not keep the association alive");
+        assert!(joined.unwrap().is_ok());
+        sender.abort();
+    }
+
+    #[tokio::test]
+    async fn valid_datagrams_keep_udp_association_alive_until_idle() {
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let (task, relay_addr, _client_ctrl) =
+            start_relay(Duration::from_millis(250), Some(client_addr)).await;
+        let sender = tokio::spawn(async move {
+            let packet = valid_client_udp_packet();
+            let _ = client.send_to(&packet, relay_addr).await;
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let _ = client.send_to(&packet, relay_addr).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !task.is_finished(),
+            "accepted client datagrams must refresh the idle deadline"
+        );
+        sender.await.unwrap();
+        let joined = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("association must still tear down after valid traffic stops");
+        assert!(joined.unwrap().is_ok());
+    }
 }
 
 /// What a `CMD_UDP_ASSOCIATE` request carries from the SOCKS5 handshake
@@ -799,12 +929,63 @@ const DNS_PORT: u16 = 53;
 /// the entry. A spoof is therefore still possible from a destination
 /// the client already contacted, but no longer from an arbitrary
 /// sender.
+/// Cap on per-session outstanding destinations / DNS TXIDs. One client can
+/// otherwise grow these sets without bound by sending to unique destinations.
+const MAX_UDP_EXPECTED_ADDRS: usize = 256;
+const MAX_UDP_EXPECTED_DNS_TXIDS: usize = 256;
+
 #[derive(Debug, Default)]
+struct BoundedSet<T: std::hash::Hash + Eq + Clone> {
+    set: HashSet<T>,
+    order: VecDeque<T>,
+    cap: usize,
+}
+
+impl<T: std::hash::Hash + Eq + Clone> BoundedSet<T> {
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn insert(&mut self, value: T) {
+        if !self.set.insert(value.clone()) {
+            return;
+        }
+        while self.order.len() >= self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        self.order.push_back(value);
+    }
+
+    fn contains(&self, value: &T) -> bool {
+        self.set.contains(value)
+    }
+
+    fn remove(&mut self, value: &T) -> bool {
+        self.set.remove(value)
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct ExpectedUdpReplies {
-    /// Destinations the client sent datagrams to (any port).
-    addrs: HashSet<SocketAddr>,
-    /// (server, DNS TXID) pairs for datagrams sent to port 53.
-    dns_txids: HashSet<(SocketAddr, u16)>,
+    /// Destinations the client sent datagrams to (any port), bounded.
+    addrs: BoundedSet<SocketAddr>,
+    /// (server, DNS TXID) pairs for datagrams sent to port 53, bounded.
+    dns_txids: BoundedSet<(SocketAddr, u16)>,
+}
+
+impl Default for ExpectedUdpReplies {
+    fn default() -> Self {
+        Self {
+            addrs: BoundedSet::with_cap(MAX_UDP_EXPECTED_ADDRS),
+            dns_txids: BoundedSet::with_cap(MAX_UDP_EXPECTED_DNS_TXIDS),
+        }
+    }
 }
 
 impl ExpectedUdpReplies {
@@ -889,7 +1070,7 @@ async fn forward_client_udp_datagram(
     packet: &[u8],
     from_addr: SocketAddr,
     ctx: &mut UdpRelayCtx<'_>,
-) {
+) -> bool {
     if let Some(expected_addr) = *ctx.client_udp_addr {
         if expected_addr != from_addr {
             tracing::warn!(
@@ -897,7 +1078,7 @@ async fn forward_client_udp_datagram(
                 from_addr,
                 expected_addr
             );
-            return;
+            return false;
         }
     } else if let Some(expected_ip) = ctx.normalized_expected_ip
         && normalize_ip(from_addr.ip()) != expected_ip
@@ -907,24 +1088,27 @@ async fn forward_client_udp_datagram(
             from_addr,
             expected_ip
         );
-        return;
+        return false;
     } else {
         // Source matches (or is not locked yet); accept the packet.
     }
 
     let Some((target_addr, payload)) = parse_socks5_udp_packet(packet) else {
-        return;
+        return false;
     };
     if ctx.client_udp_addr.is_none() {
         *ctx.client_udp_addr = Some(from_addr);
     }
     match target_addr {
         TargetAddr::Ip(addr) => {
-            if !is_forbidden_destination_ip(addr.ip()) {
+            if is_forbidden_destination_ip(addr.ip()) {
+                false
+            } else {
                 // Record the destination before sending, so the reply
                 // can be checked against it (see `ExpectedUdpReplies`).
                 ctx.expected.note_sent(addr, payload);
                 let _ = ctx.virtual_udp.send_to(payload, addr).await;
+                true
             }
         }
         TargetAddr::Domain(dom, port) => {
@@ -933,7 +1117,7 @@ async fn forward_client_udp_datagram(
                     "Dropping UDP datagram for '{}': DNS resolution queue full",
                     dom
                 );
-                return;
+                return false;
             }
             let tunnel = Arc::clone(ctx.target_tunnel);
             let tx = ctx.dns_tx.clone();
@@ -957,6 +1141,7 @@ async fn forward_client_udp_datagram(
                     }
                 }
             });
+            true
         }
     }
 }
@@ -967,17 +1152,18 @@ async fn forward_virtual_to_relay(
     client_udp_addr: Option<SocketAddr>,
     out_pkt_buf: &mut [u8],
     relay_socket: &tokio::net::UdpSocket,
-) {
+) -> bool {
     let Some(c_addr) = client_udp_addr else {
-        return;
+        return false;
     };
     let hdr_len = write_socks5_udp_header(&TargetAddr::Ip(peer_addr), out_pkt_buf);
     if let Some(dst) = out_pkt_buf.get_mut(hdr_len..hdr_len + payload.len()) {
         dst.copy_from_slice(payload);
         if let Some(frame) = out_pkt_buf.get(..hdr_len + payload.len()) {
-            let _ = relay_socket.send_to(frame, c_addr).await;
+            return relay_socket.send_to(frame, c_addr).await.is_ok();
         }
     }
+    false
 }
 
 async fn dispatch_resolved_udp_datagram(
@@ -1050,7 +1236,7 @@ async fn forward_virtual_datagram(
     expected: &mut ExpectedUdpReplies,
     out_pkt_buf: &mut [u8],
     relay_socket: &tokio::net::UdpSocket,
-) {
+) -> bool {
     if expected.is_expected(peer_addr, payload) {
         forward_virtual_to_relay(
             payload,
@@ -1059,34 +1245,41 @@ async fn forward_virtual_datagram(
             out_pkt_buf,
             relay_socket,
         )
-        .await;
+        .await
     } else {
         tracing::warn!(
             "Dropping tunnel UDP datagram from unexpected source {}; no outstanding request to it in this session",
             peer_addr
         );
+        false
     }
 }
 
 /// Handle one datagram received on the client-facing relay socket.
-/// Returns false when the loop should stop (socket error).
+/// Returns `(continue_loop, valid_activity)`: `continue_loop` is false on a
+/// socket error, and `valid_activity` is true only when the datagram passed
+/// source/destination checks and was forwarded (or queued for a domain
+/// target), so rejected datagrams do not refresh the idle deadline.
 async fn handle_relay_recv(
     relay_res: io::Result<(usize, SocketAddr)>,
     relay_buf: &[u8],
     ctx: &mut UdpRelayCtx<'_>,
-) -> bool {
+) -> (bool, bool) {
     let Ok((n, from_addr)) = relay_res else {
         tracing::debug!("Tokio UDP relay socket recv error: {:?}", relay_res.err());
-        return false;
+        return (false, false);
     };
-    if let Some(pkt) = relay_buf.get(..n) {
-        forward_client_udp_datagram(pkt, from_addr, ctx).await;
-    }
-    true
+    let forwarded = match relay_buf.get(..n) {
+        Some(pkt) => forward_client_udp_datagram(pkt, from_addr, ctx).await,
+        None => false,
+    };
+    (true, forwarded)
 }
 
 /// Handle one datagram received on the virtual (tunnel) socket.
-/// Returns false when the loop should stop (socket error).
+/// Returns `(continue_loop, valid_activity)`: only a reply that passed
+/// [`ExpectedUdpReplies`] and was actually forwarded to the client counts as
+/// activity.
 async fn handle_virtual_recv(
     virtual_res: io::Result<(usize, SocketAddr)>,
     virtual_buf: &[u8],
@@ -1094,23 +1287,26 @@ async fn handle_virtual_recv(
     expected: &mut ExpectedUdpReplies,
     out_pkt_buf: &mut [u8],
     relay_socket: &tokio::net::UdpSocket,
-) -> bool {
+) -> (bool, bool) {
     let Ok((n, peer_addr)) = virtual_res else {
         tracing::debug!("Virtual UDP socket recv error: {:?}", virtual_res.err());
-        return false;
+        return (false, false);
     };
-    if let Some(payload) = virtual_buf.get(..n) {
-        forward_virtual_datagram(
-            payload,
-            peer_addr,
-            client_udp_addr,
-            expected,
-            out_pkt_buf,
-            relay_socket,
-        )
-        .await;
-    }
-    true
+    let forwarded = match virtual_buf.get(..n) {
+        Some(payload) => {
+            forward_virtual_datagram(
+                payload,
+                peer_addr,
+                client_udp_addr,
+                expected,
+                out_pkt_buf,
+                relay_socket,
+            )
+            .await
+        }
+        None => false,
+    };
+    (true, forwarded)
 }
 
 /// Loops relaying UDP datagrams between client and tunnel until client TCP closes.
@@ -1122,6 +1318,37 @@ async fn run_udp_relay_loop<S: AsyncRead + Unpin>(
     expected_client_ip: Option<IpAddr>,
     initial_client: Option<SocketAddr>,
 ) -> io::Result<()> {
+    run_udp_relay_loop_with_timeout(
+        control_stream,
+        relay_socket,
+        virtual_udp,
+        target_tunnel,
+        expected_client_ip,
+        initial_client,
+        std::time::Duration::from_mins(5),
+    )
+    .await
+}
+
+/// [`run_udp_relay_loop`] with an explicit idle timeout, so tests can exercise
+/// idle teardown without waiting the production five minutes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "testable relay loop mirrors run_udp_relay_loop plus an explicit idle timeout"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "single relay loop handles both directions, idle timeout, client-source binding and expected-reply validation"
+)]
+async fn run_udp_relay_loop_with_timeout<S: AsyncRead + Unpin>(
+    control_stream: &mut S,
+    relay_socket: tokio::net::UdpSocket,
+    virtual_udp: Box<dyn ProxyUdpSocket>,
+    target_tunnel: Arc<dyn ProxyTunnelTarget>,
+    expected_client_ip: Option<IpAddr>,
+    initial_client: Option<SocketAddr>,
+    idle_timeout: std::time::Duration,
+) -> io::Result<()> {
     let relay_socket = Arc::new(relay_socket);
     let mut tcp_byte = [0u8; 1];
     let mut client_udp_addr: Option<SocketAddr> = initial_client.filter(|addr| {
@@ -1132,7 +1359,6 @@ async fn run_udp_relay_loop<S: AsyncRead + Unpin>(
     let mut relay_buf = vec![0u8; 65536];
     let mut virtual_buf = vec![0u8; 65536];
     let mut out_pkt_buf = vec![0u8; 65536 + 32];
-    let idle_timeout = std::time::Duration::from_mins(5);
     let mut dns_tasks = tokio::task::JoinSet::new();
     let (dns_tx, mut dns_rx) = tokio::sync::mpsc::channel::<(Vec<SocketAddr>, Bytes)>(64);
     let mut payload_pool = UdpPayloadPool::default();
@@ -1144,6 +1370,10 @@ async fn run_udp_relay_loop<S: AsyncRead + Unpin>(
     // `UDP_FIRST_DATAGRAM_GRACE`); after that an unpinned session is
     // closed instead of waiting the full idle timeout for a hijacker.
     let first_datagram_deadline = tokio::time::Instant::now() + UDP_FIRST_DATAGRAM_GRACE;
+    // Idle deadline is based on the last *accepted* activity, not on every
+    // received datagram: rejected packets must not keep the association
+    // alive indefinitely (audit run-1 #66).
+    let mut last_valid_activity = tokio::time::Instant::now();
 
     loop {
         while let Some(res) = dns_tasks.try_join_next() {
@@ -1151,8 +1381,9 @@ async fn run_udp_relay_loop<S: AsyncRead + Unpin>(
         }
         let grace =
             udp_first_datagram_grace_sleep(client_udp_addr.is_some(), first_datagram_deadline);
+        let idle_deadline = last_valid_activity + idle_timeout;
         tokio::select! {
-            () = tokio::time::sleep(idle_timeout) => {
+            () = tokio::time::sleep_until(idle_deadline) => {
                 tracing::debug!("SOCKS5 UDP ASSOCIATE relay timed out after {:?} of inactivity", idle_timeout);
                 break;
             }
@@ -1184,13 +1415,18 @@ async fn run_udp_relay_loop<S: AsyncRead + Unpin>(
                     payload_pool: &mut payload_pool,
                     expected: &mut expected,
                 };
-                if !handle_relay_recv(relay_res, &relay_buf, &mut ctx).await {
+                let (continue_loop, activity) =
+                    handle_relay_recv(relay_res, &relay_buf, &mut ctx).await;
+                if activity {
+                    last_valid_activity = tokio::time::Instant::now();
+                }
+                if !continue_loop {
                     break;
                 }
             }
 
             virtual_res = virtual_udp.recv_from(&mut virtual_buf) => {
-                if !handle_virtual_recv(
+                let (continue_loop, activity) = handle_virtual_recv(
                     virtual_res,
                     &virtual_buf,
                     client_udp_addr,
@@ -1198,8 +1434,11 @@ async fn run_udp_relay_loop<S: AsyncRead + Unpin>(
                     &mut out_pkt_buf,
                     &relay_socket,
                 )
-                .await
-                {
+                .await;
+                if activity {
+                    last_valid_activity = tokio::time::Instant::now();
+                }
+                if !continue_loop {
                     break;
                 }
             }
