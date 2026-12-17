@@ -649,7 +649,12 @@ impl TunnelManager {
                 continue;
             };
             let is_disabled = entry.is_disabled();
-            if is_disabled && *entry.state.read() == TunnelState::Active {
+            if is_disabled
+                && matches!(
+                    *entry.state.read(),
+                    TunnelState::Active | TunnelState::Activating
+                )
+            {
                 self.suspend_disabled_tunnel(&entry).await;
             } else if was_disabled
                 && !is_disabled

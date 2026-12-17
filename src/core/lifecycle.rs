@@ -79,6 +79,59 @@ impl Drop for TunnelConnGuard {
     }
 }
 
+/// Shared ownership of a `HalfOpen` trial slot claimed during selection.
+///
+/// The slot is released exactly once when the last holder of the lease
+/// (the [`GuardedTunnelTarget`] or a UDP socket it handed out) is dropped
+/// without a recorded verdict. A target whose selection did not claim a
+/// trial slot (a `Healthy`/`Untested` tunnel, or a `ById` selection that
+/// was already routable without a slot) owns nothing and never releases
+/// another request's slot (audit run-1 #58).
+#[derive(Debug)]
+struct TrialLease {
+    health: Option<Arc<TunnelHealthTracker>>,
+    owned: bool,
+    resolved: std::sync::atomic::AtomicBool,
+}
+
+impl TrialLease {
+    fn new(health: Option<Arc<TunnelHealthTracker>>, owned: bool) -> Self {
+        Self {
+            health,
+            owned,
+            resolved: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Mark the trial as resolved; returns true only for the first
+    /// recorded verdict so later datagrams/operations do not re-count it.
+    fn mark_resolved(&self) -> bool {
+        !self.resolved.swap(true, Ordering::SeqCst)
+    }
+
+    /// Record an inconclusive verdict: release the claimed slot without
+    /// touching status or failure count. A target that does not own the
+    /// slot records nothing, so it cannot clear another request's slot.
+    fn resolve_inconclusive(&self) {
+        let first = self.mark_resolved();
+        if first
+            && self.owned
+            && let Some(h) = &self.health
+        {
+            h.record_inconclusive();
+        }
+    }
+}
+
+impl Drop for TrialLease {
+    fn drop(&mut self) {
+        // Release the slot when the last holder goes away without a
+        // verdict (cancellation, abandoned request, UDP session closed
+        // before any datagram resolved the trial).
+        self.resolve_inconclusive();
+    }
+}
+
 /// A [`ProxyTunnelTarget`] wrapper that holds an RAII [`TunnelConnGuard`].
 #[derive(Debug)]
 pub struct GuardedTunnelTarget {
@@ -87,21 +140,11 @@ pub struct GuardedTunnelTarget {
     health: Option<Arc<TunnelHealthTracker>>,
     threshold: usize,
     cooldown: Duration,
-    trial_resolved: Arc<std::sync::atomic::AtomicBool>,
+    trial_lease: Arc<TrialLease>,
     /// Pool warm list to seed on a proven dial, if this target was
     /// built by a pool router. `None` for dedicated routers and
     /// test-built targets, which have no pool to seed.
     warm_list: Option<Arc<WarmList>>,
-}
-
-impl Drop for GuardedTunnelTarget {
-    fn drop(&mut self) {
-        if !self.trial_resolved.load(Ordering::Relaxed)
-            && let Some(h) = &self.health
-        {
-            h.release_trial_slot();
-        }
-    }
 }
 
 impl GuardedTunnelTarget {
@@ -113,12 +156,18 @@ impl GuardedTunnelTarget {
             health: None,
             threshold: 3,
             cooldown: Duration::from_secs(30),
-            trial_resolved: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            trial_lease: Arc::new(TrialLease::new(None, false)),
             warm_list: None,
         }
     }
 
     /// Wrap an active tunnel, connection guard, and health tracker into a guarded target.
+    ///
+    /// The target is treated as owning any claimed `HalfOpen` trial slot
+    /// (keeps the legacy constructor contract relied on by tests and
+    /// direct callers). Routers that know whether their selection
+    /// actually claimed a slot must override this with
+    /// [`Self::set_trial_ownership`].
     pub fn new_with_health(
         tunnel: Arc<ActiveTunnel>,
         guard: TunnelConnGuard,
@@ -129,12 +178,23 @@ impl GuardedTunnelTarget {
         Self {
             tunnel,
             guard: Arc::new(guard),
-            health: Some(health),
+            health: Some(Arc::clone(&health)),
             threshold,
             cooldown,
-            trial_resolved: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            trial_lease: Arc::new(TrialLease::new(Some(health), true)),
             warm_list: None,
         }
+    }
+
+    /// Tell this target whether its selection actually claimed the
+    /// tunnel's `HalfOpen` trial slot. Only an owning target releases
+    /// the slot when dropped without a verdict.
+    pub fn set_trial_ownership(&mut self, owned: bool) {
+        // Retire the placeholder lease without treating it as a verdict:
+        // dropping an unresolved owning lease would release the slot
+        // that this call is only re-describing.
+        self.trial_lease.mark_resolved();
+        self.trial_lease = Arc::new(TrialLease::new(self.health.clone(), owned));
     }
 
     /// Attach the pool warm list this target reports proven dials to.
@@ -151,9 +211,10 @@ impl GuardedTunnelTarget {
         threshold: usize,
         cooldown: Duration,
     ) -> Self {
-        self.health = Some(health);
+        self.health = Some(Arc::clone(&health));
         self.threshold = threshold;
         self.cooldown = cooldown;
+        self.trial_lease = Arc::new(TrialLease::new(Some(health), true));
         self
     }
 
@@ -189,7 +250,7 @@ impl GuardedTunnelTarget {
         let health = self.health.clone();
         let threshold = self.threshold;
         let cooldown = self.cooldown;
-        let trial_resolved = Arc::clone(&self.trial_resolved);
+        let trial_lease = Arc::clone(&self.trial_lease);
         Box::pin(async move {
             match tunnel
                 .resolve_all_in_tunnel_with_mode(domain, ip_mode)
@@ -209,17 +270,21 @@ impl GuardedTunnelTarget {
                     Ok(ips)
                 }
                 Err(e) => {
-                    trial_resolved.store(true, Ordering::Relaxed);
                     if let Some(h) = &health {
                         let handshaked_recently = handshake_is_fresh(
                             tunnel.stats.last_handshake.load(Ordering::Relaxed),
                             now_unix_secs(),
                         );
                         if is_destination_caused_error(e.kind(), handshaked_recently) {
-                            h.record_inconclusive();
+                            // Only an owning target may release the
+                            // shared HalfOpen slot as inconclusive.
+                            trial_lease.resolve_inconclusive();
                         } else {
+                            trial_lease.mark_resolved();
                             h.record_failure(threshold, cooldown);
                         }
+                    } else {
+                        trial_lease.mark_resolved();
                     }
                     let err = if e.kind() == io::ErrorKind::TimedOut
                         && tunnel.stats.last_handshake.load(Ordering::Relaxed) == 0
@@ -308,7 +373,7 @@ impl ProxyTunnelTarget for GuardedTunnelTarget {
         let health = self.health.clone();
         let threshold = self.threshold;
         let cooldown = self.cooldown;
-        let trial_resolved = Arc::clone(&self.trial_resolved);
+        let trial_lease = Arc::clone(&self.trial_lease);
         let warm_list = self.warm_list.clone();
         Box::pin(async move {
             // Time the dial: the verdict feeds the Peak-EWMA latency
@@ -323,7 +388,7 @@ impl ProxyTunnelTarget for GuardedTunnelTarget {
                     let sample_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     tunnel.stats.record_rtt_sample(sample_ms);
-                    trial_resolved.store(true, Ordering::Relaxed);
+                    trial_lease.mark_resolved();
                     if let Some(h) = &health {
                         h.record_success();
                     }
@@ -337,7 +402,6 @@ impl ProxyTunnelTarget for GuardedTunnelTarget {
                     Ok(guarded)
                 }
                 Err(e) => {
-                    trial_resolved.store(true, Ordering::Relaxed);
                     let handshaked_recently = handshake_is_fresh(
                         tunnel.stats.last_handshake.load(Ordering::Relaxed),
                         now_unix_secs(),
@@ -354,10 +418,14 @@ impl ProxyTunnelTarget for GuardedTunnelTarget {
                     }
                     if let Some(h) = &health {
                         if is_destination_caused_error(e.kind(), handshaked_recently) {
-                            h.record_inconclusive();
+                            // Release only a slot this target owns.
+                            trial_lease.resolve_inconclusive();
                         } else {
+                            trial_lease.mark_resolved();
                             h.record_failure(threshold, cooldown);
                         }
+                    } else {
+                        trial_lease.mark_resolved();
                     }
                     let err = if e.kind() == io::ErrorKind::TimedOut
                         && tunnel.stats.last_handshake.load(Ordering::Relaxed) == 0
@@ -384,28 +452,31 @@ impl ProxyTunnelTarget for GuardedTunnelTarget {
         let health = self.health.clone();
         let threshold = self.threshold;
         let cooldown = self.cooldown;
-        let trial_resolved = Arc::clone(&self.trial_resolved);
+        let trial_lease = Arc::clone(&self.trial_lease);
         Box::pin(async move {
             match tunnel.udp_bind(local_port).await {
                 Ok(socket) => {
-                    trial_resolved.store(true, Ordering::Relaxed);
-                    if let Some(h) = &health {
-                        // Binding a virtual UDP socket only allocates
-                        // a local port in the netstack — no packet has
-                        // crossed the WireGuard handshake — so granting
-                        // a UDP relay proves nothing about the tunnel.
-                        // It must not promote the tunnel to Healthy or
-                        // reset its failure count.
-                        h.record_inconclusive();
-                    }
+                    // Binding a virtual UDP socket only allocates a
+                    // local port in the netstack — no packet has
+                    // crossed the WireGuard handshake — so granting a
+                    // UDP relay proves nothing about the tunnel. It
+                    // must neither promote the tunnel nor release the
+                    // claimed HalfOpen trial slot; the socket holds
+                    // the slot until the first datagram verdict
+                    // (success, error) or releases it on close
+                    // (audit run-1 #59).
                     let guarded: Box<dyn ProxyUdpSocket> = Box::new(GuardedUdpSocket {
                         inner: socket,
                         _guard: guard,
+                        health,
+                        threshold,
+                        cooldown,
+                        trial_lease,
                     });
                     Ok(guarded)
                 }
                 Err(e) => {
-                    trial_resolved.store(true, Ordering::Relaxed);
+                    trial_lease.mark_resolved();
                     if let Some(h) = &health {
                         h.record_failure(threshold, cooldown);
                     }
@@ -452,18 +523,13 @@ impl ProxyTunnelTarget for GuardedTunnelTarget {
     fn note_attempt_aborted(&self) {
         // Idempotent per target instance: the swap claims the verdict
         // exactly once, so a budget abort after an inner per-candidate
-        // timeout cannot count the same attempt twice.
-        if self.trial_resolved.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        if let Some(h) = &self.health {
-            // A budget-aborted attempt ended without a verdict about the
-            // tunnel — the destination may simply be slow — so it must not
-            // count as a failure (audit run-1, medium). Release the
-            // HalfOpen trial slot without touching status or failure
-            // count; the next request may trial the tunnel again.
-            h.record_inconclusive();
-        }
+        // timeout cannot count the same attempt twice. A budget-aborted
+        // attempt ended without a verdict about the tunnel — the
+        // destination may simply be slow — so it must not count as a
+        // failure (audit run-1, medium). Release the HalfOpen trial slot
+        // only if this target owns it, without touching status or
+        // failure count; the next request may trial the tunnel again.
+        self.trial_lease.resolve_inconclusive();
     }
 
     fn is_live(&self) -> bool {
@@ -498,11 +564,36 @@ impl ProxyTunnelTarget for GuardedTunnelTarget {
 pub struct GuardedUdpSocket {
     inner: Box<dyn ProxyUdpSocket>,
     _guard: Arc<TunnelConnGuard>,
+    health: Option<Arc<TunnelHealthTracker>>,
+    threshold: usize,
+    cooldown: Duration,
+    /// Held until the first datagram verdict resolves the HalfOpen trial
+    /// or this socket (the last lease holder) is dropped without one.
+    trial_lease: Arc<TrialLease>,
 }
 
 impl std::fmt::Debug for GuardedUdpSocket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GuardedUdpSocket").finish_non_exhaustive()
+    }
+}
+
+impl GuardedUdpSocket {
+    /// Resolve the tunnel's `HalfOpen` trial from the first datagram
+    /// verdict: a received datagram proves the tunnel works, a
+    /// send/receive error is a tunnel failure. Later datagrams are
+    /// normal traffic and must not re-count against the breaker.
+    fn record_datagram_verdict(&self, ok: bool) {
+        if !self.trial_lease.mark_resolved() {
+            return;
+        }
+        if let Some(h) = &self.health {
+            if ok {
+                h.record_success();
+            } else {
+                h.record_failure(self.threshold, self.cooldown);
+            }
+        }
     }
 }
 
@@ -512,14 +603,35 @@ impl ProxyUdpSocket for GuardedUdpSocket {
         buf: &'a [u8],
         target: SocketAddr,
     ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
-        self.inner.send_to(buf, target)
+        let fut = self.inner.send_to(buf, target);
+        Box::pin(async move {
+            match fut.await {
+                Ok(n) => Ok(n),
+                Err(e) => {
+                    self.record_datagram_verdict(false);
+                    Err(e)
+                }
+            }
+        })
     }
 
     fn recv_from<'a>(
         &'a self,
         buf: &'a mut [u8],
     ) -> Pin<Box<dyn Future<Output = io::Result<(usize, SocketAddr)>> + Send + 'a>> {
-        self.inner.recv_from(buf)
+        let fut = self.inner.recv_from(buf);
+        Box::pin(async move {
+            match fut.await {
+                Ok(v) => {
+                    self.record_datagram_verdict(true);
+                    Ok(v)
+                }
+                Err(e) => {
+                    self.record_datagram_verdict(false);
+                    Err(e)
+                }
+            }
+        })
     }
 
     fn local_port(&self) -> u16 {
@@ -1143,6 +1255,18 @@ impl LifecycleController {
         self.close_all_tunnels().await;
     }
 
+    /// Tear down a tunnel's active handle. Caller holds `entry.activation_lock`.
+    async fn teardown_tunnel_locked(&self, id: &str, entry: &TunnelEntry) {
+        let maybe_active = entry.active.write().take();
+        if let Some(active) = maybe_active {
+            tracing::debug!("Closing and shutting down netstack for tunnel '{}'", id);
+            let () = active.device.suspend().await;
+            active.close_netstack().await;
+        }
+        self.detach_vpn_tunnel(id);
+        *entry.state.write() = TunnelState::Dormant;
+    }
+
     /// Cleanly close a tunnel: terminates its smoltcp reactor task and suspends its WireGuard device.
     pub async fn close_tunnel(&self, id: &str) -> Result<(), CoreError> {
         let entry = self
@@ -1152,14 +1276,21 @@ impl LifecycleController {
 
         let _lock = entry.activation_lock.lock().await;
 
-        let maybe_active = entry.active.write().take();
-        if let Some(active) = maybe_active {
-            tracing::debug!("Closing and shutting down netstack for tunnel '{}'", id);
-            let () = active.device.suspend().await;
-            active.close_netstack().await;
+        // Re-check under activation_lock: between the caller's snapshot
+        // (the idle checker saw Suspended + zero connections) and this
+        // lock, a concurrent get_or_activate may have resumed/booted the
+        // tunnel and armed a connection guard. Taking entry.active and
+        // suspending it then would tear down a live connection and leave
+        // the entry Dormant while active_conns > 0 (audit run-1 #60).
+        if entry.stats.active_conns.load(Ordering::SeqCst) > 0 {
+            tracing::debug!(
+                "Skipping close for tunnel '{}': active connections exist",
+                id
+            );
+            return Ok(());
         }
-        self.detach_vpn_tunnel(id);
-        *entry.state.write() = TunnelState::Dormant;
+
+        self.teardown_tunnel_locked(id, &entry).await;
         Ok(())
     }
 
@@ -1316,6 +1447,21 @@ impl LifecycleController {
                     ));
                 }
 
+                // Admin disable may have raced the resume await: never
+                // hand back an Active handle for a tunnel disabled while
+                // it was being resumed (audit run-1 #61). Put the device
+                // back to sleep and revert state to Suspended; the
+                // activation guard does the revert.
+                if entry.is_disabled() {
+                    tracing::debug!("Suspending tunnel '{}': disabled while resuming", id);
+                    let () = active.device.suspend().await;
+                    drop(activating_guard);
+                    return Err(CoreError::ActivationFailed(
+                        id.to_string(),
+                        "tunnel is disabled".into(),
+                    ));
+                }
+
                 *entry.state.write() = TunnelState::Active;
                 activating_guard.defuse();
                 self.attach_vpn_route(&entry);
@@ -1337,6 +1483,24 @@ impl LifecycleController {
                     .await
                 {
                     Ok(active) => {
+                        // Re-check after boot: an admin disable that
+                        // landed during boot must cancel this activation
+                        // instead of accepting a connection on a tunnel
+                        // the administrator turned off (audit run-1 #61).
+                        if entry.is_disabled() {
+                            tracing::debug!(
+                                "Discarding newly booted tunnel '{}': disabled while activating",
+                                id
+                            );
+                            let () = active.device.suspend().await;
+                            active.close_netstack().await;
+                            self.detach_vpn_tunnel(id);
+                            drop(activating_guard);
+                            return Err(CoreError::ActivationFailed(
+                                id.to_string(),
+                                "tunnel is disabled".into(),
+                            ));
+                        }
                         *entry.active.write() = Some(Arc::clone(&active));
                         *entry.state.write() = TunnelState::Active;
                         activating_guard.defuse();
@@ -1419,6 +1583,19 @@ impl LifecycleController {
                     ));
                 }
 
+                // Admin disable may have raced the resume await: put the
+                // device back to sleep rather than returning an Active
+                // handle for a disabled tunnel (audit run-1 #61).
+                if entry.is_disabled() {
+                    tracing::debug!("Suspending tunnel '{}': disabled while resuming", id);
+                    let () = active.device.suspend().await;
+                    drop(activating_guard);
+                    return Err(CoreError::ActivationFailed(
+                        id.to_string(),
+                        "tunnel is disabled".into(),
+                    ));
+                }
+
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -1445,6 +1622,23 @@ impl LifecycleController {
                     .await
                 {
                     Ok(active) => {
+                        // Re-check after boot: a disable that landed
+                        // during boot cancels this activation (audit
+                        // run-1 #61).
+                        if entry.is_disabled() {
+                            tracing::debug!(
+                                "Discarding newly booted tunnel '{}': disabled while activating",
+                                id
+                            );
+                            let () = active.device.suspend().await;
+                            active.close_netstack().await;
+                            self.detach_vpn_tunnel(id);
+                            drop(activating_guard);
+                            return Err(CoreError::ActivationFailed(
+                                id.to_string(),
+                                "tunnel is disabled".into(),
+                            ));
+                        }
                         *entry.active.write() = Some(Arc::clone(&active));
                         *entry.state.write() = TunnelState::Active;
                         activating_guard.defuse();
@@ -1879,10 +2073,26 @@ impl LifecycleController {
                 idle_secs,
                 close_after
             );
-            if let Err(e) = self.close_tunnel(&entry.id).await {
+            if let Err(e) = self.close_idle_suspended_tunnel(&entry).await {
                 tracing::warn!("Failed to close tunnel '{}': {e}", entry.id);
             }
         }
+    }
+
+    /// Close an idle suspended tunnel only after re-checking under
+    /// `activation_lock` that it is still Suspended with no live
+    /// connections. A concurrent get_or_activate that raced the idle
+    /// snapshot wins: the tunnel and its new connection stay alive.
+    async fn close_idle_suspended_tunnel(&self, entry: &TunnelEntry) -> Result<(), CoreError> {
+        let _lock = entry.activation_lock.lock().await;
+        if *entry.state.read() != TunnelState::Suspended {
+            return Ok(());
+        }
+        if entry.stats.active_conns.load(Ordering::SeqCst) > 0 {
+            return Ok(());
+        }
+        self.teardown_tunnel_locked(&entry.id, entry).await;
+        Ok(())
     }
 
     /// Periodically inspects all tunnels and suspends idle lazy tunnels.
@@ -2124,5 +2334,254 @@ mod tests {
             Arc::ptr_eq(&first.shared_cache, &controller.front_dns_cache()),
             "the shared cache is the controller's front cache"
         );
+    }
+    fn make_test_tunnel_config(id: &str) -> crate::config::TunnelConfig {
+        crate::config::TunnelConfig {
+            id: id.to_string(),
+            interface: WgInterfaceConfig {
+                private_key: StaticSecret::from([42u8; 32]),
+                addresses: vec!["172.16.0.2/32".parse().unwrap()],
+                dns: vec!["1.1.1.1".parse().unwrap()],
+                listen_port: None,
+                mtu: 1420,
+            },
+            peers: vec![test_peer("127.0.0.1:51820")],
+        }
+    }
+
+    fn half_open_claimed_tracker() -> Arc<TunnelHealthTracker> {
+        let tracker = Arc::new(TunnelHealthTracker::new());
+        tracker.record_failure(1, Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(tracker.is_routable(), "test setup: claim the HalfOpen slot");
+        assert_eq!(tracker.current_status(), HealthStatus::HalfOpen);
+        tracker
+    }
+
+    struct FakeUdpSocket {
+        recv_error: bool,
+    }
+
+    impl ProxyUdpSocket for FakeUdpSocket {
+        fn send_to<'a>(
+            &'a self,
+            buf: &'a [u8],
+            _target: SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+            Box::pin(async move { Ok(buf.len()) })
+        }
+
+        fn recv_from<'a>(
+            &'a self,
+            _buf: &'a mut [u8],
+        ) -> Pin<Box<dyn Future<Output = io::Result<(usize, SocketAddr)>> + Send + 'a>> {
+            let fail = self.recv_error;
+            Box::pin(async move {
+                if fail {
+                    Err(io::Error::other("fake udp receive error"))
+                } else {
+                    Ok((1, "127.0.0.1:9".parse().unwrap()))
+                }
+            })
+        }
+
+        fn local_port(&self) -> u16 {
+            0
+        }
+    }
+
+    fn guarded_fake_udp(tracker: &Arc<TunnelHealthTracker>, recv_error: bool) -> GuardedUdpSocket {
+        GuardedUdpSocket {
+            inner: Box::new(FakeUdpSocket { recv_error }),
+            _guard: Arc::new(TunnelConnGuard::new("t-udp", Arc::new(TunnelStats::new()))),
+            health: Some(Arc::clone(tracker)),
+            threshold: 3,
+            cooldown: Duration::from_secs(30),
+            trial_lease: Arc::new(TrialLease::new(Some(Arc::clone(tracker)), true)),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_udp_datagram_verdict_resolves_half_open_trial() {
+        // Audit run-1 #59: the first received datagram proves the
+        // tunnel works and promotes the HalfOpen trial to Healthy.
+        let tracker = half_open_claimed_tracker();
+        let socket = guarded_fake_udp(&tracker, false);
+        let mut buf = [0u8; 8];
+        let _ = socket
+            .recv_from(&mut buf)
+            .await
+            .expect("fake receive succeeds");
+        assert_eq!(tracker.current_status(), HealthStatus::Healthy);
+        assert_eq!(tracker.consecutive_failures(), 0);
+        drop(socket);
+    }
+
+    #[tokio::test]
+    async fn test_udp_datagram_error_and_drop_release_half_open_trial() {
+        // A receive error is a tunnel failure and trips the breaker.
+        let tracker = half_open_claimed_tracker();
+        let socket = guarded_fake_udp(&tracker, true);
+        let mut buf = [0u8; 8];
+        assert!(socket.recv_from(&mut buf).await.is_err());
+        assert_eq!(tracker.current_status(), HealthStatus::Unhealthy);
+        assert_eq!(tracker.consecutive_failures(), 2);
+        assert!(!tracker.is_routable());
+        drop(socket);
+
+        // A socket closed before any datagram releases the slot as
+        // inconclusive without touching status or failure count.
+        let tracker = half_open_claimed_tracker();
+        let socket = guarded_fake_udp(&tracker, true);
+        drop(socket);
+        assert_eq!(tracker.current_status(), HealthStatus::HalfOpen);
+        assert_eq!(tracker.consecutive_failures(), 1);
+        assert!(tracker.can_route());
+    }
+
+    #[tokio::test]
+    async fn test_non_owning_guarded_target_drop_preserves_trial_slot() {
+        let registry = Arc::new(TunnelRegistry::new());
+        let entry = registry
+            .register(TunnelEntry::new(
+                "t-nonowner",
+                make_test_tunnel_config("t-nonowner"),
+                LifecycleMode::Lazy,
+            ))
+            .unwrap();
+        let lifecycle = LifecycleController::new(
+            Arc::clone(&registry),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+
+        // Another request owns the HalfOpen trial slot.
+        entry.health.mark_unhealthy(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(entry.health.is_routable());
+        assert!(!entry.health.can_route());
+
+        let (active, guard) = lifecycle.get_or_activate("t-nonowner").await.unwrap();
+        let mut target = GuardedTunnelTarget::new_with_health(
+            active,
+            guard,
+            Arc::clone(&entry.health),
+            3,
+            Duration::from_secs(30),
+        );
+        // This selection did not claim the slot (e.g. a ById selection
+        // that never owned it); dropping it must not clear the owner's.
+        target.set_trial_ownership(false);
+        drop(target);
+        assert!(
+            !entry.health.can_route(),
+            "non-owning target drop must not release another request's HalfOpen slot"
+        );
+
+        entry.health.record_inconclusive();
+        assert!(entry.health.can_route());
+        lifecycle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_udp_bind_holds_half_open_trial_until_socket_close() {
+        let registry = Arc::new(TunnelRegistry::new());
+        let entry = registry
+            .register(TunnelEntry::new(
+                "t-udp-trial",
+                make_test_tunnel_config("t-udp-trial"),
+                LifecycleMode::Lazy,
+            ))
+            .unwrap();
+        let lifecycle = LifecycleController::new(
+            Arc::clone(&registry),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+
+        entry.health.mark_unhealthy(Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(entry.health.is_routable());
+        let (active, guard) = lifecycle.get_or_activate("t-udp-trial").await.unwrap();
+        let mut target = GuardedTunnelTarget::new_with_health(
+            active,
+            guard,
+            Arc::clone(&entry.health),
+            3,
+            Duration::from_secs(30),
+        );
+        target.set_trial_ownership(true);
+
+        let socket = target.udp_bind(0).await.unwrap();
+        assert!(
+            !entry.health.can_route(),
+            "UDP bind success must keep the HalfOpen trial slot held"
+        );
+        assert_eq!(entry.health.current_status(), HealthStatus::HalfOpen);
+        drop(target);
+        assert!(
+            !entry.health.can_route(),
+            "the UDP socket still holds the trial slot after the target drops"
+        );
+        drop(socket);
+        assert!(
+            entry.health.can_route(),
+            "closing the UDP session without a datagram releases the slot as inconclusive"
+        );
+        assert_eq!(entry.health.current_status(), HealthStatus::HalfOpen);
+        lifecycle.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_close_tunnel_and_idle_close_respect_live_connections() {
+        let registry = Arc::new(TunnelRegistry::new());
+        let entry = registry
+            .register(TunnelEntry::new(
+                "t-close-race",
+                make_test_tunnel_config("t-close-race"),
+                LifecycleMode::Lazy,
+            ))
+            .unwrap();
+        let lifecycle = LifecycleController::new(
+            Arc::clone(&registry),
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+        );
+
+        let (active, guard) = lifecycle.get_or_activate("t-close-race").await.unwrap();
+        assert_eq!(entry.stats.active_conns.load(Ordering::SeqCst), 1);
+        assert_eq!(*entry.state.read(), TunnelState::Active);
+
+        // A close racing a newly active connection must not tear down
+        // the device while a guard is held (audit run-1 #60).
+        lifecycle.close_tunnel("t-close-race").await.unwrap();
+        assert_eq!(*entry.state.read(), TunnelState::Active);
+        assert!(
+            entry.active.read().is_some(),
+            "active tunnel must not be torn down with a live connection"
+        );
+        assert!(Arc::ptr_eq(entry.active.read().as_ref().unwrap(), &active));
+
+        // The idle-close helper also refuses an Active tunnel.
+        lifecycle.close_idle_suspended_tunnel(&entry).await.unwrap();
+        assert_eq!(*entry.state.read(), TunnelState::Active);
+        assert!(entry.active.read().is_some());
+
+        drop(guard);
+        lifecycle.suspend_tunnel("t-close-race").await.unwrap();
+        assert_eq!(*entry.state.read(), TunnelState::Suspended);
+
+        // Suspended but with a live guard: the idle close re-checks
+        // both state and active_conns under activation_lock and skips.
+        let manual_guard = TunnelConnGuard::new("t-close-race", Arc::clone(&entry.stats));
+        lifecycle.close_idle_suspended_tunnel(&entry).await.unwrap();
+        assert_eq!(*entry.state.read(), TunnelState::Suspended);
+        assert!(entry.active.read().is_some());
+
+        drop(manual_guard);
+        lifecycle.close_idle_suspended_tunnel(&entry).await.unwrap();
+        assert_eq!(*entry.state.read(), TunnelState::Dormant);
+        assert!(entry.active.read().is_none());
+        lifecycle.stop().await;
     }
 }
