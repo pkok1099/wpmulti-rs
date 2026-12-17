@@ -156,3 +156,14 @@ MB/s, daemon CPU 0.66-0.70 core. docs/perf-optimization-2026-12-16.md updated
   Soak uses one tunnel because the operator's 40/199 configs are identical
   clones sharing one WireGuard key and fight over the WARP endpoint when
   several are active/probed at once.
+
+## 2026-12-17 — UDP ASSOCIATE via real WARP + push to GitHub
+
+- Verified SOCKS5 UDP ASSOCIATE end-to-end through the real `wgcf-001` WARP
+  tunnel: DNS queries sent through the UDP relay to 1.1.1.1:53, 8.8.8.8:53
+  and 1.0.0.1:53 all returned valid answers (3/3, rcode=0). Previously UDP
+  ASSOCIATE was only covered by mock/unit tests.
+- Pushed branch `perf/overhead-memory-optimization-2026-12-17` to
+  github.com:pkok1099/wpmulti-rs with author pkok1099 <onlasdan@duck.com>;
+  branch is based on origin/main (6c26b04) with commits for the local snapshot
+  sync and the optimizations. main untouched.

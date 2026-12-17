@@ -185,6 +185,11 @@ di atas adalah validasi pada kode final.
 ### Uji fungsional tambahan (final)
 - 5 siklus suspend/resume single-tunnel (idle 3 s): 5/5 `warp=on`, state
   `Suspended` setelah idle, RSS 7.6 → 8.6 MiB (tanpa lompatan 25 MiB/resume).
+- **SOCKS5 UDP ASSOCIATE nyata lewat WARP** (config `wgcf-001` yang sama):
+  associative request granted, DNS query via UDP relay ke `1.1.1.1:53`,
+  `8.8.8.8:53`, `1.0.0.1:53` — 3/3 reply valid (`rcode=0`, 2 answer
+  records). Ukuran buffer UDP tidak diubah; risiko datagram besar tetap
+  seperti didokumentasikan.
 - Churn 20 tunnel klon setelah fix GRO slab: RSS tetap ~10–12 MiB (sebelumnya
   melonjak ~25.6 MiB per resume hingga ~500 MiB dalam 90 s).
 - Review 13 sub-agen + 6 agen verifikasi ulang read-only; semua temuan high
