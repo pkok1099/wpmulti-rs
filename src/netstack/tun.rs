@@ -454,18 +454,56 @@ impl FlowTable {
     /// table is at `MAX_FLOW_ENTRIES` and the key is new, expired
     /// entries are dropped first, then the oldest flow is evicted, so
     /// the table never grows past the cap.
-    pub fn insert(&mut self, key: FlowKey, route: FlowRoute) {
+    ///
+    /// Returns `false` without changing the table when this flow's
+    /// NAT-adjusted key is already the reverse-NAT index entry of a
+    /// different live forward flow. Two forward keys that differ only
+    /// in `src` can map onto one NAT five-tuple; allowing the second
+    /// binding would overwrite the first owner and make return packets
+    /// for one local endpoint get rewritten and delivered to the other
+    /// (audit run-1, #71). The colliding flow is refused instead.
+    pub fn insert(&mut self, key: FlowKey, route: FlowRoute) -> bool {
+        let new_nat_key = (route.nat_src != route.orig_src).then(|| FlowKey {
+            src: route.nat_src,
+            ..key
+        });
+        if let Some(nat_key) = new_nat_key
+            && let Some(owner) = self.reverse.get(&nat_key).copied()
+            && owner != key
+        {
+            let owner_expired = self.entries.get(&owner).is_some_and(|entry| {
+                Instant::now().duration_since(entry.last_seen) > self.idle_timeout
+            });
+            if owner_expired {
+                // The old owner is already idle-expired; drop it (and
+                // its reverse binding) so a stale index entry does not
+                // block a new flow from claiming the NAT five-tuple.
+                self.remove(&owner);
+            } else if self.entries.contains_key(&owner) {
+                return false;
+            }
+        }
         if !self.entries.contains_key(&key) && self.entries.len() >= MAX_FLOW_ENTRIES {
             self.prune_expired();
             if self.entries.len() >= MAX_FLOW_ENTRIES {
                 self.evict_oldest();
             }
         }
-        if route.nat_src != route.orig_src {
-            let nat_key = FlowKey {
-                src: route.nat_src,
+        // Re-pinning an existing flow with a different NAT source must
+        // drop its old reverse entry, or a later `remove` would leave
+        // that stale mapping behind.
+        if let Some(old) = self.entries.get(&key)
+            && old.route.nat_src != old.route.orig_src
+        {
+            let old_nat_key = FlowKey {
+                src: old.route.nat_src,
                 ..key
             };
+            if self.reverse.get(&old_nat_key) == Some(&key) {
+                self.reverse.remove(&old_nat_key);
+            }
+        }
+        if let Some(nat_key) = new_nat_key {
             self.reverse.insert(nat_key, key);
         }
         self.entries.insert(
@@ -475,6 +513,7 @@ impl FlowTable {
                 last_seen: Instant::now(),
             },
         );
+        true
     }
 
     /// Evict the least-recently-seen flow (and its reverse-NAT index,
@@ -486,6 +525,9 @@ impl FlowTable {
     }
 
     /// Drop a flow pin (e.g. its tunnel was detached mid-flight).
+    /// A reverse-NAT index entry is removed only when it still maps
+    /// back to `key`, so removing a flow cannot delete the binding of
+    /// a different flow that now owns the same NAT five-tuple.
     pub fn remove(&mut self, key: &FlowKey) {
         if let Some(entry) = self.entries.get(key)
             && entry.route.nat_src != entry.route.orig_src
@@ -494,7 +536,9 @@ impl FlowTable {
                 src: entry.route.nat_src,
                 ..*key
             };
-            self.reverse.remove(&nat_key);
+            if self.reverse.get(&nat_key) == Some(key) {
+                self.reverse.remove(&nat_key);
+            }
         }
         self.entries.remove(key);
     }
@@ -616,6 +660,12 @@ impl std::fmt::Debug for TunTables {
 const MAX_SNOOP_PENDING: usize = 1024;
 const MAX_SNOOP_LEARNED: usize = 4096;
 const MAX_SNOOP_IPS_PER_ANSWER: usize = 32;
+/// A pending query older than this is stale: its answer is not
+/// learned and the entry is dropped. Expired entries are also pruned
+/// when `note_query` needs room at `MAX_SNOOP_PENDING`; an entry that
+/// is never answered may therefore sit until the cap prunes it, but
+/// the map is hard-capped so this cannot grow without bound.
+const SNOOP_PENDING_TTL: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 struct PendingQuery {
     domain: String,
@@ -652,7 +702,7 @@ impl DnsSnoop {
         if self.pending.len() >= MAX_SNOOP_PENDING {
             let now = Instant::now();
             self.pending
-                .retain(|_, entry| now.duration_since(entry.sent) < Duration::from_secs(30));
+                .retain(|_, entry| now.duration_since(entry.sent) < SNOOP_PENDING_TTL);
             // Still full: evict the oldest pending query so the map
             // never grows past the cap.
             if self.pending.len() >= MAX_SNOOP_PENDING
@@ -689,9 +739,19 @@ impl DnsSnoop {
         let Some(id) = read_u16_be(payload, 0) else {
             return;
         };
-        let Some(pending) = self.pending.remove(&(key.dst, key.dst_port, id)) else {
+        let pending_key = (key.dst, key.dst_port, id);
+        // Look the pending query up without consuming it: a malformed,
+        // wrong-server, or wrong-question reply must not suppress
+        // learning from the later genuine answer (audit run-1, #64).
+        // An entry past its TTL is stale and is dropped here so a
+        // never-answered or malformed-answer query cannot linger.
+        let Some(pending) = self.pending.get(&pending_key).cloned() else {
             return;
         };
+        if Instant::now().duration_since(pending.sent) >= SNOOP_PENDING_TTL {
+            self.pending.remove(&pending_key);
+            return;
+        }
         // Bind the answer to the query it claims to answer: it must
         // come from the server that was asked, and its question
         // section must match the asked name and type. An answer from
@@ -707,6 +767,9 @@ impl DnsSnoop {
         let Ok((ips, ttl)) = crate::netstack::dns::parse_response(payload, id) else {
             return;
         };
+        // The answer passed every validation; consume the pending
+        // query now so a replay of this same answer cannot learn twice.
+        self.pending.remove(&pending_key);
         // Learn the answer into the shared front cache under the
         // plain server's scope, so the next identical query is
         // answered locally in front of tunnel selection, whichever
@@ -1725,7 +1788,14 @@ impl TunEndpoint {
         };
         {
             let mut flows = self.flows.lock();
-            flows.insert(*key, route.clone());
+            if !flows.insert(*key, route.clone()) {
+                tracing::debug!(
+                    "TunEndpoint: refusing flow {} -> {}: reverse-NAT binding already owned by another flow",
+                    key.src,
+                    key.dst
+                );
+                return None;
+            }
             if flows.len() > 1024 {
                 flows.prune_expired();
             }
@@ -2367,6 +2437,260 @@ mod tests {
             );
             prev_reverse_len = table.reverse.len();
         }
+    }
+
+    #[test]
+    fn test_dns_snoop_invalid_answer_does_not_consume_pending_query() {
+        let mut snoop = DnsSnoop::default();
+        let front = DnsLruCache::new(2048);
+        let query =
+            crate::netstack::dns::build_query("video.example.com", QueryType::A, 0x1234).unwrap();
+        snoop.note_query(&snoop_query_key(20000), &query);
+        let answers = vec![(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 300)];
+        let genuine =
+            crate::netstack::dns::build_response(&query, &answers).expect("response builds");
+        let cache_key = front_dns_cache_key("plain:1.1.1.1", "video.example.com", QueryType::A);
+
+        // Wrong source server: rejected, pending kept.
+        let wrong_server = FlowKey {
+            src: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            ..snoop_answer_key(20000)
+        };
+        snoop.note_response(&wrong_server, &genuine, "tunnel-a", &front);
+        assert_eq!(
+            snoop.pending.len(),
+            1,
+            "wrong-server reply must not consume pending"
+        );
+        assert!(front.get_hit(&cache_key).is_none());
+
+        // Right server, wrong question: rejected, pending kept.
+        let other_query =
+            crate::netstack::dns::build_query("other.example.com", QueryType::A, 0x1234).unwrap();
+        let wrong_question =
+            crate::netstack::dns::build_response(&other_query, &answers).expect("response builds");
+        snoop.note_response(
+            &snoop_answer_key(20000),
+            &wrong_question,
+            "tunnel-a",
+            &front,
+        );
+        assert_eq!(
+            snoop.pending.len(),
+            1,
+            "wrong-question reply must not consume pending"
+        );
+        assert!(front.get_hit(&cache_key).is_none());
+
+        // Right server and question but truncated answer (parse_response
+        // fails): rejected, pending kept.
+        let truncated = &genuine[..genuine.len() - 16];
+        snoop.note_response(&snoop_answer_key(20000), truncated, "tunnel-a", &front);
+        assert_eq!(
+            snoop.pending.len(),
+            1,
+            "unparseable reply must not consume pending"
+        );
+        assert!(front.get_hit(&cache_key).is_none());
+
+        // The genuine answer arriving after all the invalid replies is
+        // still learned and consumes the pending entry.
+        snoop.note_response(&snoop_answer_key(20000), &genuine, "tunnel-a", &front);
+        assert_eq!(snoop.pending.len(), 0, "successful answer consumes pending");
+        let hit = front
+            .get_hit(&cache_key)
+            .expect("front cache hit after genuine snooped answer");
+        assert_eq!(hit.ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    }
+
+    #[test]
+    fn test_dns_snoop_stale_pending_query_expires() {
+        let mut snoop = DnsSnoop::default();
+        let front = DnsLruCache::new(2048);
+        let query =
+            crate::netstack::dns::build_query("video.example.com", QueryType::A, 0x1234).unwrap();
+        snoop.note_query(&snoop_query_key(20000), &query);
+        let pending_key = (snoop_query_key(20000).src, 20000, 0x1234);
+        snoop
+            .pending
+            .get_mut(&pending_key)
+            .expect("pending recorded")
+            .sent = Instant::now() - SNOOP_PENDING_TTL - Duration::from_secs(1);
+        let answers = vec![(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 300)];
+        let genuine =
+            crate::netstack::dns::build_response(&query, &answers).expect("response builds");
+        snoop.note_response(&snoop_answer_key(20000), &genuine, "tunnel-a", &front);
+        assert!(
+            snoop.pending.is_empty(),
+            "an answer to a stale pending query drops the entry"
+        );
+        assert!(
+            front
+                .get_hit(&front_dns_cache_key(
+                    "plain:1.1.1.1",
+                    "video.example.com",
+                    QueryType::A
+                ))
+                .is_none(),
+            "a stale pending query must not learn an answer"
+        );
+    }
+
+    #[test]
+    fn test_flow_table_refuses_reverse_nat_collision() {
+        let mut table = FlowTable::default();
+        let app_src: IpAddr = "10.0.0.2".parse().unwrap();
+        let stack_src: IpAddr = "10.255.255.254".parse().unwrap();
+        let nat_src: IpAddr = "10.0.0.100".parse().unwrap();
+        let key_a = FlowKey {
+            proto: PROTO_TCP,
+            src: app_src,
+            dst: "1.1.1.1".parse().unwrap(),
+            src_port: 50000,
+            dst_port: 443,
+        };
+        // A second local source with the same destination and port
+        // maps to the same NAT five-tuple (src replaced by nat_src).
+        let key_b = FlowKey {
+            src: stack_src,
+            ..key_a
+        };
+        let route = |orig_src: IpAddr| FlowRoute {
+            tunnel_id: "tunnel-a".to_string(),
+            orig_src,
+            nat_src,
+        };
+        assert!(
+            table.insert(key_a, route(app_src)),
+            "first NATed flow pins normally"
+        );
+        let nat_key = FlowKey {
+            src: nat_src,
+            ..key_a
+        };
+        assert_eq!(
+            table
+                .lookup_reverse(&nat_key)
+                .expect("reverse lookup works")
+                .orig_src,
+            app_src
+        );
+
+        assert!(
+            !table.insert(key_b, route(stack_src)),
+            "colliding reverse-NAT binding must be refused"
+        );
+        assert!(
+            table.lookup(&key_b).is_none(),
+            "refused flow must not be pinned without its reverse binding"
+        );
+        assert_eq!(
+            table.reverse.len(),
+            1,
+            "refused flow must not overwrite the existing reverse entry"
+        );
+        assert_eq!(
+            table
+                .lookup_reverse(&nat_key)
+                .expect("existing reverse binding remains")
+                .orig_src,
+            app_src,
+            "return packets must still be rewritten to the original owner"
+        );
+
+        // Removing the refused key is a no-op and must not delete the
+        // owner's reverse binding; removing the owner does clean it up.
+        table.remove(&key_b);
+        assert_eq!(
+            table
+                .lookup_reverse(&nat_key)
+                .expect("owner reverse binding survives unrelated remove")
+                .orig_src,
+            app_src
+        );
+        table.remove(&key_a);
+        assert!(
+            table.reverse.is_empty(),
+            "removing the owner deletes its reverse binding"
+        );
+    }
+
+    #[test]
+    fn test_flow_table_expired_owner_does_not_block_colliding_flow() {
+        let mut table = FlowTable::new(Duration::from_millis(5));
+        let app_src: IpAddr = "10.0.0.2".parse().unwrap();
+        let stack_src: IpAddr = "10.255.255.254".parse().unwrap();
+        let nat_src: IpAddr = "10.0.0.100".parse().unwrap();
+        let key_a = FlowKey {
+            proto: PROTO_TCP,
+            src: app_src,
+            dst: "1.1.1.1".parse().unwrap(),
+            src_port: 50000,
+            dst_port: 443,
+        };
+        let key_b = FlowKey {
+            src: stack_src,
+            ..key_a
+        };
+        let route = |orig_src: IpAddr| FlowRoute {
+            tunnel_id: "tunnel-a".to_string(),
+            orig_src,
+            nat_src,
+        };
+        assert!(table.insert(key_a, route(app_src)));
+        std::thread::sleep(Duration::from_millis(15));
+        // The old owner is idle-expired, so the colliding flow may take
+        // over the NAT five-tuple instead of being permanently blocked.
+        assert!(table.insert(key_b, route(stack_src)));
+        assert_eq!(table.reverse.len(), 1);
+        let nat_key = FlowKey {
+            src: nat_src,
+            ..key_b
+        };
+        assert_eq!(
+            table
+                .lookup_reverse(&nat_key)
+                .expect("new owner reverse binding")
+                .orig_src,
+            stack_src
+        );
+    }
+
+    #[test]
+    fn test_flow_table_repin_drops_old_reverse_binding() {
+        let mut table = FlowTable::default();
+        let orig_src: IpAddr = "10.0.0.2".parse().unwrap();
+        let old_nat: IpAddr = "10.0.0.100".parse().unwrap();
+        let new_nat: IpAddr = "10.0.0.200".parse().unwrap();
+        let key = FlowKey {
+            proto: PROTO_TCP,
+            src: orig_src,
+            dst: "1.1.1.1".parse().unwrap(),
+            src_port: 50000,
+            dst_port: 443,
+        };
+        let route = |nat_src: IpAddr| FlowRoute {
+            tunnel_id: "tunnel-a".to_string(),
+            orig_src,
+            nat_src,
+        };
+        assert!(table.insert(key, route(old_nat)));
+        let old_nat_key = FlowKey {
+            src: old_nat,
+            ..key
+        };
+        assert!(table.lookup_reverse(&old_nat_key).is_some());
+        assert!(table.insert(key, route(new_nat)));
+        assert!(
+            table.lookup_reverse(&old_nat_key).is_none(),
+            "old reverse binding must be dropped when a flow is re-pinned to a new NAT source"
+        );
+        let new_nat_key = FlowKey {
+            src: new_nat,
+            ..key
+        };
+        assert!(table.lookup_reverse(&new_nat_key).is_some());
+        assert_eq!(table.reverse.len(), 1);
     }
 
     #[test]
